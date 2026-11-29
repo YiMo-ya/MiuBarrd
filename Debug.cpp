@@ -1,5 +1,6 @@
 #include "Debug.h"
 #include "Shared.h"
+#include "Write.h"
 #include <pdhmsg.h>
 #include <pdh.h>
 #include <d3dkmthk.h>
@@ -438,7 +439,7 @@ void DrawLeft(RenWin& window)
     for (int i = 0; i < 10 - countCpu; i++) CpuText += L" ";
     CpuText += L"] " + to_wstring(CPU) + L"%";
 
-    wstring GpuText = L"CPU >> [";
+    wstring GpuText = L"GPU >> [";
     int countGpu = GetPs10(GPU);
     for (int i = 0; i < countGpu; i++) GpuText += L"l";
     for (int i = 0; i < 10 - countGpu; i++) GpuText += L" ";
@@ -451,6 +452,9 @@ void DrawLeft(RenWin& window)
     XText::Xyprintf(Pos.x, Pos.y + Space * 4, L"TOUCHPOS >> " + to_wstring(MousePos.x) + L" " + to_wstring(MousePos.y),window);
     int TouchNum = XMsg::TouchMsg::GetTouchNum();
     XText::Xyprintf(Pos.x, Pos.y + Space * 5, L"TOUCHNUM >> " + to_wstring(TouchNum), window);
+
+    int WriteSize = WriteUsage::GetSize();
+    XText::Xyprintf(Pos.x, Pos.y + Space * 6, L"CURDATASIZE >> " + to_wstring(WriteSize), window);
 }
 
 void DrawRight(RenWin& window)

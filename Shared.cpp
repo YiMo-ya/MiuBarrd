@@ -12,4 +12,4 @@ std::wstring ShaderPath = std::filesystem::current_path().wstring() + L"\\Shader
 
 int UpdateUser = 0;
 
-std::string VER = "1.8.1.1";
+std::string VER = "2.0.1.7";

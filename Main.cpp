@@ -11,6 +11,7 @@
 #include "Update.h"
 #include "Error.h"
 #include "Hotbar.h"
+#include "AI.h"
 #include <dbghelp.h>
 #include <iostream>
 #pragma comment(lib, "dbghelp.lib")
@@ -315,6 +316,9 @@ void App(RenWin& window)
 		BottomMessage::MessageManage(window);
 		RightMessage::Manage(window);
 
+		//绘制AI
+		//AI::Draw(window);
+
 		//书写逻辑
 		Write::WriteT(window);
 
@@ -481,6 +485,8 @@ int main()
 		XWindow::RemoveWindowExStyle(MainWindow, WS_EX_LAYERED);
 
 		SetWindowPos(MainWindow.getNativeHandle(), HWND_DESKTOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+		XText::FindFont(L"微软雅黑");
 
 		WindowSize = ScreenSize;
 		Error::ShowError(

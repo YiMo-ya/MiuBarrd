@@ -3616,7 +3616,7 @@ void DrawEraseRect(RenWin& window)
 	
 	Vector2i erasePos = XMsg::MouseMsg::GetMousePosWindow();
 
-	static float BasicScale = WindowSize.x / 500 / ScreenScale / 512.0;
+	static float BasicScale = WindowSize.x / 950.0 * ScreenScale / 512.0;
 	float ImgScale = BasicScale * Write::EraseSize;
 
 	static IMAGE Erase;
@@ -4137,7 +4137,7 @@ void DrawImageLayer(RenWin& window)
 
 bool StraightenWriteData(
 	vector<WriteData>& WriteDataTemp,
-	float tolerance = 16.0f / ScreenScale,
+	float tolerance = 16.0f * ScreenScale * 100.0 / GetCurPage().Scale,
 	float minLength = 150.f * ScreenScale * 100.0 / GetCurPage().Scale)
 {
 	const size_t N = WriteDataTemp.size();
@@ -4351,6 +4351,7 @@ bool StraightenWriteData(
 		auto& d = WriteDataTemp[k];
 
 		d.w = Tool::PenSize;
+		if (WriteCamera::EnableWriteCamera) d.w /= 3;
 
 		auto project = [&](float x, float y, float& ox, float& oy) {
 			float p = (x - cx) * dirX + (y - cy) * dirY;
@@ -4614,7 +4615,9 @@ bool StraightenWriteDataToCircle(
 
 		for (size_t i = 0; i < N; ++i) {
 			WriteData& d = WriteDataTemp[i];
+
 			d.w = Tool::PenSize;
+			if (WriteCamera::EnableWriteCamera) d.w /= 3;
 
 			if (!(meanR > 1e-2f) || !isfinite(meanR)) return false;
 
@@ -4663,7 +4666,9 @@ bool StraightenWriteDataToCircle(
 
 		for (size_t i = 0; i < N; ++i) {
 			WriteData& d = WriteDataTemp[i];
+
 			d.w = Tool::PenSize;
+			if (WriteCamera::EnableWriteCamera) d.w /= 3;
 
 			auto project = [&](float x, float y, float& ox, float& oy) {
 				float u = x - cx, v = y - cy;
@@ -5153,12 +5158,17 @@ void MoveCamera()
 						movex = x - temp_mousep.x;
 						movey = y - temp_mousep.y;
 
-						auto& pd = GetCurPage();
-						pd.CameraPos.x += movex * 100 / pd.Scale;
-						pd.CameraPos.y += movey * 100 / pd.Scale;
+						static int MaxMove = 20 * ScreenScale;
 
-						FlushWriteLayer = true;
-						FlushImageLayer = true;
+						if(abs(movex) < MaxMove && abs(movey) < MaxMove)
+						{
+							auto& pd = GetCurPage();
+							pd.CameraPos.x += movex * 100 / pd.Scale;
+							pd.CameraPos.y += movey * 100 / pd.Scale;
+
+							FlushWriteLayer = true;
+							FlushImageLayer = true;
+						}
 					}
 					temp_mousep.x = x;
 					temp_mousep.y = y;
@@ -5182,10 +5192,13 @@ void MoveCamera()
 	int wheel = XMsg::MouseMsg::GetMouseWheel();
 	static int WheelClock = 0;
 
+	static int StopWheelClock = 0;
+	if (StopWheelClock > 0) StopWheelClock -= 1;
 	//缩放
 	if (Tool::ToolCount == 3 || wheel != 0)
 	{
-		if (wheel != 0)
+		if (TouchNum > 2) StopWheelClock = 30;
+		if (wheel != 0 && TouchNum < 3 && StopWheelClock == 0)
 		{
 			WriteStopTime = 15;
 
@@ -5194,42 +5207,45 @@ void MoveCamera()
 			int prevScale = GetCurPage().Scale;
 			int delta = wheel / 100;
 
-			MoveSleepTime = 10;
-
-			int AfterScale = prevScale + delta;
-			if (AfterScale < 5) AfterScale = 5;
-			if (AfterScale > 5000) AfterScale = 5000;
-
-			// 只有在实际缩放发生变化时才调整位置
-			if (AfterScale != prevScale)
+			if(abs(delta) < 20)
 			{
-				auto& pd = GetCurPage();
+				MoveSleepTime = 10;
 
-				float oldScale = pd.Scale / 100.0f;
-				float newScale = AfterScale / 100.0f;
+				int AfterScale = prevScale + delta;
+				if (AfterScale < 5) AfterScale = 5;
+				if (AfterScale > 5000) AfterScale = 5000;
 
-				float cx = WindowSize.x / 2.0f;
-				float cy = WindowSize.y / 2.0f;
-
-				pd.CameraPos.x += (int)(cx * (1.0f / newScale - 1.0f / oldScale));
-				pd.CameraPos.y += (int)(cy * (1.0f / newScale - 1.0f / oldScale));
-
-				pd.Scale = AfterScale;
-
-				GetCurPage().Scale = AfterScale;
-
-				if (BottomMessage::IsMessageNow(101))
+				// 只有在实际缩放发生变化时才调整位置
+				if (AfterScale != prevScale)
 				{
-					BottomMessage::UpdateCurrentMessageText(L"缩放: " + to_wstring(AfterScale) + L"%");
-					BottomMessage::UpdateCurretnMessageTime(120);
-				}
-				else
-				{
-					BottomMessage::AddMessage(101, L"缩放: " + to_wstring(AfterScale) + L"%", BottomMessageType_INFO, 120);
-				}
+					auto& pd = GetCurPage();
 
-				FlushWriteLayer = true;
-				FlushImageLayer = true;
+					float oldScale = pd.Scale / 100.0f;
+					float newScale = AfterScale / 100.0f;
+
+					float cx = WindowSize.x / 2.0f;
+					float cy = WindowSize.y / 2.0f;
+
+					pd.CameraPos.x += (int)(cx * (1.0f / newScale - 1.0f / oldScale));
+					pd.CameraPos.y += (int)(cy * (1.0f / newScale - 1.0f / oldScale));
+
+					pd.Scale = AfterScale;
+
+					GetCurPage().Scale = AfterScale;
+
+					if (BottomMessage::IsMessageNow(101))
+					{
+						BottomMessage::UpdateCurrentMessageText(L"缩放: " + to_wstring(AfterScale) + L"%");
+						BottomMessage::UpdateCurretnMessageTime(120);
+					}
+					else
+					{
+						BottomMessage::AddMessage(101, L"缩放: " + to_wstring(AfterScale) + L"%", BottomMessageType_INFO, 120);
+					}
+
+					FlushWriteLayer = true;
+					FlushImageLayer = true;
+				}
 			}
 		}
 	}
@@ -7364,7 +7380,7 @@ EV StartScale;
 
 void WriteCamera::Start()
 {
-	static int InitW = WindowSize.x,InitH = WindowSize.y * 1.2;
+	static int InitW = 3264,InitH = 2448;
 
 	int DI = 0;
 	ifstream DeviceIndex("DeviceIndex.ini");
@@ -7422,6 +7438,13 @@ void WriteCamera::Draw(RenWin& window)
 		CameraManager::DrawCameraImage(
 			dx, dy, Scale * StartScale.value / 100.0,
 			window);
+
+		static bool DebugOut = false;
+		if (!DebugOut)
+		{
+			DebugClass::PushMsg(L"Camera Size_ " + to_wstring(CameraManager::GetW()) + L" " + to_wstring(CameraManager::GetH()));
+			DebugOut = true;
+		}
 	}
 	else
 	{
@@ -7431,6 +7454,8 @@ void WriteCamera::Draw(RenWin& window)
 		Vector2u Size = img.texture.getSize();
 		img.w = int(Size.x);
 		img.h = int(Size.y);
+
+		
 
 		XImage::PutScaleImage(img, dx, dy, Scale, Scale, window, 0.5, 0.5);
 	}
@@ -7882,3 +7907,15 @@ void ShareWriteImage::PollShareImage()
 }
 
 #pragma endregion
+
+int WriteUsage::GetSize()
+{
+	if (!GetCurPage().Data.empty())
+	{
+		return (GetCurPage().Data.size() - 1) * MAX_MEMORY_BLOCK + GetCurPage().Data.back().size();
+	}
+	else
+	{
+		return 0;
+	}
+}

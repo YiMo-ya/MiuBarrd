@@ -30,11 +30,14 @@ namespace
 	}
 }
 
+
 class QuickChooseUI
 {
 	//内部圆环动画
 	EV InRoundAngle;
 	EV InRoundSize;
+
+	int MsgSleep = 20;
 
 	//外环动画
 	EV OutRoundAngle[6];
@@ -156,44 +159,48 @@ class QuickChooseUI
 		}
 
 		//消息检测
-		if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft) && XMsg::TouchMsg::GetTouchNum() < 2)
+		if (MsgSleep == 0)
 		{
-			Vector2i MP = XMsg::MouseMsg::GetMousePosWindow();
-			int ClickV = CheckRadialMenu(MP, pos, OutRoundBasicSize, InRoundBasicSize,60);
-			if (ClickV > -1)
+			if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft) && XMsg::TouchMsg::GetTouchNum() < 2)
 			{
-				if (ClickV == 0) Tool::SetMainToolCount(0);
-				if (ClickV == 1) Tool::SetMainToolCount(1);
-				if (ClickV == 2) Tool::SetMainToolCount(3);
-				if (ClickV == 3)
+				Vector2i MP = XMsg::MouseMsg::GetMousePosWindow();
+				int ClickV = CheckRadialMenu(MP, pos, OutRoundBasicSize, InRoundBasicSize, 60);
+				if (ClickV > -1)
 				{
-					if (XFile::Exists(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe"))
+					if (ClickV == 0) Tool::SetMainToolCount(0);
+					if (ClickV == 1) Tool::SetMainToolCount(1);
+					if (ClickV == 2) Tool::SetMainToolCount(3);
+					if (ClickV == 3)
 					{
-						ShellExecuteW(
-							NULL, L"open",
-							(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe").c_str(),
-							NULL, GetDirOfFile(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe").c_str(), SW_SHOW);
-					}
-					else
-					{
-						RightMessage::ShowMessage(
-							L"无法加载计时器插件，错误代码：NOAPPLICATION", L"加载插件", RightMessageType_ERROR);
+						if (XFile::Exists(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe"))
+						{
+							ShellExecuteW(
+								NULL, L"open",
+								(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe").c_str(),
+								NULL, GetDirOfFile(filesystem::current_path().wstring() + L"\\Extens\\Clocker\\MiuClock.exe").c_str(), SW_SHOW);
+						}
+						else
+						{
+							RightMessage::ShowMessage(
+								L"无法加载计时器插件，错误代码：NOAPPLICATION", L"加载插件", RightMessageType_ERROR);
 
-						BottomMessage::AddMessage(106, L"加载插件：计时器 失败", BottomMessageType_ERROR, 180);
+							BottomMessage::AddMessage(106, L"加载插件：计时器 失败", BottomMessageType_ERROR, 180);
+						}
+					}
+					if (ClickV == 4)
+					{
+						Tool::StartCamera(window);
+					}
+					if (ClickV == 5)
+					{
+						Tool::StartTempLayer();
 					}
 				}
-				if (ClickV == 4)
-				{
-					Tool::StartCamera(window);
-				}
-				if (ClickV == 5)
-				{
-					Tool::StartTempLayer();
-				}
+
+				return true;
 			}
-
-			return true;
 		}
+		else MsgSleep -= 1;
 
 		return false;
 	}
@@ -237,6 +244,7 @@ public:
 	}
 };
 
+
 void EnterQuickChoose(RenWin& window)
 {
 	//获取鼠标坐标作为工具显示坐标
@@ -276,7 +284,7 @@ void Hotbar::Main(RenWin& window)
 
 	int TouchNum = XMsg::TouchMsg::GetTouchNum();
 
-	if (TouchNum > 2)
+	if (TouchNum > 3 && TouchNum < 5)
 	{
 		Clock3f += 1;
 	}
