@@ -1129,6 +1129,301 @@ void MoveChooseRect(Vector2i DeltaWorld)
 	FlushWriteLayer = true;
 }
 
+// ============================================================================
+// 选区四边缩放
+// ============================================================================
+
+/// <summary>
+/// 选区缩放命中的边（位掩码）。值为 0 表示没有命中任何边。
+/// 之所以拆成位掩码而不是枚举：四角同时命中两条边，用位或表达更自然，
+/// 角拖动即可一次改变宽高两个方向。
+/// </summary>
+enum ChooseEdgeMask
+{
+	ChooseEdgeNone = 0,
+	ChooseEdgeLeft = 1 << 0,
+	ChooseEdgeRight = 1 << 1,
+	ChooseEdgeTop = 1 << 2,
+	ChooseEdgeBottom = 1 << 3,
+};
+
+/// <summary>
+/// 当前正在缩放的是哪条/哪几条边（0 表示未处于缩放状态）。
+/// </summary>
+static int ChooseResizeEdge = ChooseEdgeNone;
+
+/// <summary>
+/// 缩放开始时记录下来的选区基准（世界坐标）。
+/// 缩放期间每帧都用「基准 + 本次累计位移」重算，而不是在上一次结果上叠加：
+/// 叠加会累积取整误差，且当宽高被钳制到最小值后无法再反向拉回。
+/// </summary>
+static Vector2i ChooseResizeBasePos = { 0, 0 };
+static Vector2i ChooseResizeBaseSize = { 0, 0 };
+
+/// <summary>
+/// 缩放开始时的选区位置与尺寸快照（世界坐标），在整个缩放过程中恒定不变。
+/// 与上面的 ChooseResizeBasePos / BaseSize 的区别：后者随拖动逐帧更新，
+/// 用于累积位移；本组值是不动的「参照系」，用于换算缩放比例与锚点。
+/// 若拿逐帧更新的值当分母，第二次调用起比例恒为 1，笔迹就不再响应缩放。
+/// </summary>
+static Vector2i ChooseResizeOriginPos = { 0, 0 };
+static Vector2i ChooseResizeOriginSize = { 0, 0 };
+
+/// <summary>
+/// 缩放开始时锁定的笔迹索引与原始坐标快照。
+/// 缩放需要改动每条笔迹的坐标，若在已缩放过的坐标上再次缩放，
+/// 会因反复取整而逐渐丢失精度（字号越缩越小、位置越缩越偏）。
+/// 因此保存原始副本，每次都以原始坐标按比例重算。
+/// </summary>
+static vector<vector<WriteData>> ChooseResizeOrigin;
+
+/// <summary>
+/// 缩放命中判定的边距（视口像素）。值越大越好点中，但过大会侵占内部拖动区域。
+/// </summary>
+static int ChooseEdgeHitMargin()
+{
+	return max(6, static_cast<int>(WindowSize.x / 200.0f));
+}
+
+/// <summary>
+/// 判断视口坐标点命中了选区的哪几条边。
+/// 判定在视口空间进行：选框绘制在视口上，用户看到的位置才是可点击的位置，
+/// 若在世界空间判定，缩放页面后边缘命中区域会随 scale 变宽或变窄。
+/// </summary>
+/// <param name="ViewPos">鼠标位置（视口坐标）。</param>
+/// <returns>命中的边位掩码组合，未命中返回 ChooseEdgeNone。</returns>
+static int HitChooseEdges(Vector2i ViewPos)
+{
+	if (!HasChooseRect) return ChooseEdgeNone;
+	if (ChooseSize.x <= 0 || ChooseSize.y <= 0) return ChooseEdgeNone;
+
+	Vector2i viewPos, viewSize;
+	WorldRectToViewRect(ChoosePos, ChooseSize, viewPos, viewSize);
+
+	const int margin = ChooseEdgeHitMargin();
+
+	const int left = viewPos.x;
+	const int right = viewPos.x + viewSize.x;
+	const int top = viewPos.y;
+	const int bottom = viewPos.y + viewSize.y;
+
+	// 先要求落在选框的外扩矩形内，避免远处点击也去做边缘判定
+	if (ViewPos.x < left - margin || ViewPos.x > right + margin) return ChooseEdgeNone;
+	if (ViewPos.y < top - margin || ViewPos.y > bottom + margin) return ChooseEdgeNone;
+
+	int mask = ChooseEdgeNone;
+
+	if (abs(ViewPos.x - left) <= margin) mask |= ChooseEdgeLeft;
+	else if (abs(ViewPos.x - right) <= margin) mask |= ChooseEdgeRight;
+
+	if (abs(ViewPos.y - top) <= margin) mask |= ChooseEdgeTop;
+	else if (abs(ViewPos.y - bottom) <= margin) mask |= ChooseEdgeBottom;
+
+	return mask;
+}
+
+/// <summary>
+/// 开始一次选区缩放：记录选区与笔迹的原始状态，供缩放过程中反复重算。
+/// </summary>
+/// <param name="EdgeMask">命中的边（非 0）。</param>
+/// <param name="Index">已锁定的笔迹索引集合（按行组织）。</param>
+void BeginChooseResize(int EdgeMask, const vector<vector<int>>& Index)
+{
+	ChooseResizeEdge = EdgeMask;
+
+	ChooseResizeBasePos = ChoosePos;
+	ChooseResizeBaseSize = ChooseSize;
+
+	// 记录全程不变的参照系：比例换算与锚点都以它为准
+	ChooseResizeOriginPos = ChoosePos;
+	ChooseResizeOriginSize = ChooseSize;
+
+	// 保存参与缩放的笔迹原始坐标快照
+	auto& page = GetCurPage();
+	ChooseResizeOrigin.clear();
+	ChooseResizeOrigin.resize(page.Data.size());
+
+	for (size_t row = 0; row < Index.size() && row < page.Data.size(); row++)
+	{
+		for (int idx : Index[row])
+		{
+			if (idx < 0 || idx >= static_cast<int>(page.Data[row].size())) continue;
+
+			ChooseResizeOrigin[row].push_back(page.Data[row][idx]);
+		}
+	}
+
+	// 缩放属于一次结构性修改，只在开始时入一次撤销栈
+	UnDoStack node;
+	node.Index = -1;
+	node.UnDoData.clear();
+	node.PageSnapshot = page.Data;
+	page.UnDoData.push(move(node));
+}
+
+/// <summary>
+/// 结束缩放：清空边缘状态与原始快照。
+/// 注意保留 ChooseDragLocked / ChooseDragLockValid，
+/// 让缩放后的选区仍能继续被整体拖动，且拖动范围与缩放前锁定的是同一批内容。
+/// </summary>
+void EndChooseResize()
+{
+	ChooseResizeEdge = ChooseEdgeNone;
+
+	ChooseResizeOrigin.clear();
+	ChooseResizeOrigin.shrink_to_fit();
+}
+
+/// <summary>
+/// 按边缘拖动量缩放选中内容（笔迹或图片）。
+/// 仅改变选区的一条边/一个角，另一侧保持不动，符合拖拽边框缩放的直觉。
+/// </summary>
+/// <param name="DeltaWorld">本轮相对上一次调用的世界位移增量。</param>
+void ResizeChooseRect(Vector2i DeltaWorld)
+{
+	if (!HasChooseRect) return;
+	if (ChooseResizeEdge == ChooseEdgeNone) return;
+	if (DeltaWorld.x == 0 && DeltaWorld.y == 0) return;
+
+	auto& page = GetCurPage();
+
+	// 由基准矩形 + 累计位移计算新的选区（世界坐标）
+	Vector2i newPos = ChooseResizeBasePos;
+	Vector2i newSize = ChooseResizeBaseSize;
+
+	if (ChooseResizeEdge & ChooseEdgeLeft)
+	{
+		newPos.x += DeltaWorld.x;
+		newSize.x -= DeltaWorld.x;
+	}
+	if (ChooseResizeEdge & ChooseEdgeRight)
+	{
+		newSize.x += DeltaWorld.x;
+	}
+	if (ChooseResizeEdge & ChooseEdgeTop)
+	{
+		newPos.y += DeltaWorld.y;
+		newSize.y -= DeltaWorld.y;
+	}
+	if (ChooseResizeEdge & ChooseEdgeBottom)
+	{
+		newSize.y += DeltaWorld.y;
+	}
+
+	// 最小尺寸钳制：避免拖成 0 尺寸后无法再拉回，也防止后续按比例换算时除零
+	const int kMinSize = 4;
+	if (newSize.x < kMinSize) newSize.x = kMinSize;
+	if (newSize.y < kMinSize) newSize.y = kMinSize;
+
+	// 更新基准，使下一次调用传入的增量继续生效
+	ChooseResizeBasePos = newPos;
+	ChooseResizeBaseSize = newSize;
+
+	// 图片缩放：直接按比例改写图片世界尺寸，位置由「选区中心」保持
+	if (ChooseImage)
+	{
+		if (ChooseImageIndex < 0 || ChooseImageIndex >= static_cast<int>(page.Images.size())) return;
+
+		ImageStruct& img = page.Images[ChooseImageIndex];
+
+		ChoosePos = newPos;
+		ChooseSize = newSize;
+
+		img.w = max(1, newSize.x);
+		img.h = max(1, newSize.y);
+
+		// pos 是世界坐标中心点：由新的选区坐标反算中心，保证拖动某条边时另一侧不动
+		img.pos.x = newPos.x + img.w / 2;
+		img.pos.y = newPos.y + img.h / 2;
+
+		FlushImageLayer = true;
+		return;
+	}
+
+	// 笔迹缩放：以缩放开始时的基准矩形为参照换算比例。
+	//
+	// 关键：分母必须是「缩放开始时的基准尺寸」，不能用 ChooseSize。
+	// 因为 ChooseSize 在每次缩放后都会被写成新尺寸，若拿它当分母，
+	// 第二次调用起 kx/ky 恒为 1，表现为「拖了但笔迹不动」。
+	const float baseW = static_cast<float>(ChooseResizeOriginSize.x > 0 ? ChooseResizeOriginSize.x : 1);
+	const float baseH = static_cast<float>(ChooseResizeOriginSize.y > 0 ? ChooseResizeOriginSize.y : 1);
+	const float kx = newSize.x / baseW;
+	const float ky = newSize.y / baseH;
+
+	// 锚点必须落在「被拖动的对边」上 —— 这是拖边框缩放的核心语义：
+	// 拉左边时右边纹丝不动，拉上边时下边纹丝不动。
+	//
+	// 之前无条件取左上角作锚点，拖左边/上边时锚点本身随拖动一起移动，
+	// 于是映射基准逐帧变化：内容被整体推着走，表现为「坐标算不对、越拉越偏」。
+	// 拖右边/下边时左上角恰好就是不动的那条边，所以旧实现在这两个方向看起来正常。
+	//
+	// 锚点取自「缩放开始时」的基准矩形而非当前选区，避免基准漂移；
+	// 不动的那条边的世界坐标在整个缩放过程中恒定：
+	//   拖左边 → 锚定右边缘 x = OriginPos.x + OriginSize.x
+	//   拖右边 → 锚定左边缘 x = OriginPos.x
+	//   拖上边 → 锚定下边缘 y = OriginPos.y + OriginSize.y
+	//   拖下边 → 锚定上边缘 y = OriginPos.y
+	const float originRight = static_cast<float>(ChooseResizeOriginPos.x + ChooseResizeOriginSize.x);
+	const float originBottom = static_cast<float>(ChooseResizeOriginPos.y + ChooseResizeOriginSize.y);
+
+	const float anchorX = (ChooseResizeEdge & ChooseEdgeLeft)
+		? originRight
+		: static_cast<float>(ChooseResizeOriginPos.x);
+
+	const float anchorY = (ChooseResizeEdge & ChooseEdgeTop)
+		? originBottom
+		: static_cast<float>(ChooseResizeOriginPos.y);
+
+	for (size_t row = 0; row < ChooseResizeOrigin.size() && row < page.Data.size(); row++)
+	{
+		if (row >= ChooseDragLocked.size()) break;
+
+		const auto& idxList = ChooseDragLocked[row];
+		auto& line = page.Data[row];
+
+		// 快照与索引集合严格一一对应（BeginChooseResize 按相同顺序压入）
+		const size_t cnt = min(idxList.size(), ChooseResizeOrigin[row].size());
+
+		for (size_t k = 0; k < cnt; k++)
+		{
+			const int idx = idxList[k];
+			if (idx < 0 || idx >= static_cast<int>(line.size())) continue;
+
+			// 从原始快照取出未缩放过的数据，再按新比例映射到当前选区
+			WriteData data = ChooseResizeOrigin[row][k];
+
+			auto mapX = [&](float x) { return anchorX + (x - anchorX) * kx; };
+			auto mapY = [&](float y) { return anchorY + (y - anchorY) * ky; };
+
+			data.x = mapX(data.x);
+			data.y = mapY(data.y);
+			data.x2 = mapX(data.x2);
+			data.y2 = mapY(data.y2);
+
+			// 柳叶笔起笔点同样跟随缩放
+			if (data.StartX >= 0) data.StartX = static_cast<int>(lround(mapX(static_cast<float>(data.StartX))));
+			if (data.StartY >= 0) data.StartY = static_cast<int>(lround(mapY(static_cast<float>(data.StartY))));
+
+			// 曲线采样点决定实际绘制形状，必须逐点缩放
+			for (auto& p : data.CurvePts)
+			{
+				p.x = mapX(p.x);
+				p.y = mapY(p.y);
+			}
+
+			// 线宽按横纵比例的平均值缩放，保持笔迹相对粗细
+			data.w *= (kx + ky) * 0.5f;
+
+			line[idx] = data;
+		}
+	}
+
+	ChoosePos = newPos;
+	ChooseSize = newSize;
+
+	FlushWriteLayer = true;
+}
+
 /// <summary>
 /// 结算尚未落到数据上的拖动位移（目前仅图片需要：它先累积再统一写回 pos）。
 /// 每帧渲染前调用一次，无待结算位移时立即返回。
@@ -1272,10 +1567,18 @@ void CopyChooseRect()
 
 	// 键 = 行下标，值 = 该行所有命中笔迹的副本
 	vector<pair<int, vector<WriteData>>> copies;
+
+	// 同时记录「每个副本在追加后所处的行内下标」，复制完成后用它把选区
+	// 精确锁定到副本上。不能靠几何判定去反推副本：副本只是比原件平移了
+	// offset，两者在选区附近会重叠，几何判定必然把原件一起框进来，
+	// 导致复制后拖动/删除会连带操作被复制的原笔迹。
+	vector<pair<int, vector<int>>> copyIndices;
+
 	for (int i = 0; i < static_cast<int>(page.Data.size()); i++)
 	{
 		const auto& row = page.Data[i];
 		vector<WriteData> rowCopy;
+		vector<int> rowIndex;
 
 		for (const auto& data : row)
 		{
@@ -1285,9 +1588,16 @@ void CopyChooseRect()
 			WriteData item = data;
 			OffsetWriteData(item, offset, offset);
 			rowCopy.push_back(move(item));
+
+			// 副本按顺序追加到行尾，故第 k 个副本的下标 = 追加前的行长度 + k
+			rowIndex.push_back(static_cast<int>(row.size()) + static_cast<int>(rowCopy.size()) - 1);
 		}
 
-		if (!rowCopy.empty()) copies.push_back({ i, move(rowCopy) });
+		if (!rowCopy.empty())
+		{
+			copies.push_back({ i, move(rowCopy) });
+			copyIndices.push_back({ i, move(rowIndex) });
+		}
 	}
 
 	if (copies.empty()) return;
@@ -1304,6 +1614,29 @@ void CopyChooseRect()
 	// 副本相对原内容偏移了一段距离，选择框同步偏移，方便用户继续拖动副本
 	ChoosePos.x += offset;
 	ChoosePos.y += offset;
+
+	// 关键：把拖动锁定集合直接指向刚生成的副本，而不是等下次拖动再做几何判定。
+	// 锁定的生命周期到下一次重新框选/重置选择为止，因此复制结束后：
+	//   - 拖动只移动副本，不会带走被复制的原笔迹；
+	//   - 删除/缩放同样只作用于副本，符合「复制即选中副本」的直觉。
+	ChooseDragLocked.clear();
+	ChooseDragLocked.resize(page.Data.size());
+
+	for (const auto& item : copyIndices)
+	{
+		if (item.first < 0 || item.first >= static_cast<int>(ChooseDragLocked.size())) continue;
+
+		ChooseDragLocked[item.first] = item.second;
+	}
+
+	ChooseDragLockValid = true;
+
+	// 副本已落在新位置，同步拖动基准，避免下一次拖动按旧矩形判定
+	ChooseDragBasePos = ChoosePos;
+	ChooseDragBaseSize = ChooseSize;
+	ChoosePendingMove = { 0, 0 };
+	ChooseDragMoved = false;
+
 	FlushWriteLayer = true;
 }
 
@@ -5567,6 +5900,9 @@ void ChooseMain(RenWin& window)
 		return;
 	}
 
+	//按钮动画
+	static EV IconOffsetY[3],IconAlpha[3];
+
 	//按下时间（兼作「拖动是否成立」的判定：过短的点击视为点选而非框选）
 	static int DownClock = 0;
 
@@ -5582,13 +5918,13 @@ void ChooseMain(RenWin& window)
 	static Vector2i LastPos = { 0, 0 };
 
 	//选中框线宽（视口像素）
-	static int lw = max(1, (int)(WindowSize.x / 1920.0));
+	static int lw = max(1, (int)(WindowSize.x / 1000.0));
 
 	static Color ChooseRectColor = XColor::AlphaColor(User::MainColor, 150);
 	static Color ChooseRectFillColor = XColor::AlphaColor(XColor::GrayColor(XColor::DarkColor(User::MainColor, 0.5), 0.7), 50);
 
 	// 图片选中时用另一种颜色，让用户一眼区分「选了图片」与「框选了笔迹」
-	static Color ChooseImageRectColor = XColor::AlphaColor(XColor::GrayColor(User::MainColor, 1.6), 200);
+	static Color ChooseImageRectColor = XColor::AlphaColor(User::MainColor, 150);
 
 	// 本帧鼠标悬停到的图片下标（-1 表示无）：用于悬停高亮提示，
 	// 避免用户只能靠“点下去试试”才能知道图片能否选中。
@@ -5600,6 +5936,10 @@ void ChooseMain(RenWin& window)
 	// 抬手时鼠标已可能移动过，重新做命中会把慢按框选误判成点图片。
 	// 另外，命中图片不再立即 SetChooseImage —— 只有短按才算点选。
 	static int PendingHitImage = -1;
+
+	// 本帧是否处于「拖选区边框缩放」状态。
+	// 复用 DragMoved 会导致缩放被当作平移结算，因此单独用一个标记区分二者。
+	static bool Resizing = false;
 
 	const bool pressing = XMsg::KeyMsg::Keystate(VK::MouseLeft) || TouchNum > 0;
 
@@ -5661,11 +6001,15 @@ void ChooseMain(RenWin& window)
 			}
 
 			// 按下帧分两大类处理：
-			//   A. 当前已有选中内容（笔迹选区或图片）→ 沿用原有逻辑，按在选区内就拖动它；
+			//   A. 当前已有选中内容（笔迹选区或图片）→ 先判四边缩放，再判区内平移；
 			//   B. 完全没有选中任何东西 → 不做即时选中，只记录按下帧命中的图片下标，
 			//      真正的「点图片还是框笔迹」由抬手帧按按下时长（<15fps）决定。
 			if (HasChooseRect)
 			{
+				// 先做四边命中判定：边缘区域属于「缩放」，优先于内部平移。
+				// 必须先于 inChooseRect 判断，否则按在边框内侧一点点会被当成拖动而无法缩放。
+				const int edgeMask = HitChooseEdges(StartPos);
+
 				// 把选区换算成视口矩形，保证缩放/平移状态下命中区域与显示一致。
 				Vector2i viewPos, viewSize;
 				WorldRectToViewRect(ChoosePos, ChooseSize, viewPos, viewSize);
@@ -5674,7 +6018,37 @@ void ChooseMain(RenWin& window)
 					(StartPos.x >= viewPos.x && StartPos.x <= viewPos.x + viewSize.x &&
 						StartPos.y >= viewPos.y && StartPos.y <= viewPos.y + viewSize.y);
 
-				if (inChooseRect)
+				if (edgeMask != ChooseEdgeNone)
+				{
+					// 按在四条边/四个角上 → 缩放当前选中内容
+					Resizing = true;
+
+					// 缩放同样依赖「锁定的内容集合」：未锁定时先按当前选区锁定一次，
+					// 保证缩放参与的笔迹与随后平移参与的是同一批。
+					if (!ChooseDragLockValid)
+					{
+						ChooseDragLocked.clear();
+						ChooseDragLocked.resize(page.Data.size());
+
+						for (size_t row = 0; row < page.Data.size(); row++)
+						{
+							const auto& line = page.Data[row];
+
+							for (size_t i = 0; i < line.size(); i++)
+							{
+								if (!WriteDataInRect(line[i], ChoosePos.x, ChoosePos.y,
+									ChooseSize.x, ChooseSize.y)) continue;
+
+								ChooseDragLocked[row].push_back(static_cast<int>(i));
+							}
+						}
+
+						ChooseDragLockValid = true;
+					}
+
+					BeginChooseResize(edgeMask, ChooseDragLocked);
+				}
+				else if (inChooseRect)
 				{
 					// 无论选中的是笔迹还是图片，按在选区内都直接进入拖动，
 					// 后续由 MoveChooseRect 根据 ChooseImage 分流到笔迹平移或图片移动。
@@ -5699,7 +6073,23 @@ void ChooseMain(RenWin& window)
 		const Vector2i pos = XMsg::MouseMsg::GetMousePosWindow();
 		LastPos = pos;
 
-		if (DragMoved)
+		if (Resizing)
+		{
+			// 缩放分支：把视口位移增量换算成世界位移，交给 ResizeChooseRect。
+			// 与平移一样只传增量，避免相机/缩放在拖动期间变化导致基准错乱。
+			const float scale = ChooseScale();
+
+			const Vector2i deltaWorld = {
+				static_cast<int>(lround((pos.x - StartPos.x) / static_cast<double>(scale))),
+				static_cast<int>(lround((pos.y - StartPos.y) / static_cast<double>(scale)))
+			};
+
+			ResizeChooseRect(deltaWorld);
+
+			// 起点跟随同步，保证下一次增量仍基于最新位置
+			StartPos = pos;
+		}
+		else if (DragMoved)
 		{
 			// 拖动已选内容：把视口位移换算成世界位移后传给 MoveChooseRect。
 			// 必须逐帧只传「增量」（相机/缩放在拖动期间随时可能变化，用绝对位置
@@ -5738,7 +6128,12 @@ void ChooseMain(RenWin& window)
 		const int w = abs(LastPos.x - StartPos.x), h = abs(LastPos.y - StartPos.y);
 		const int x = min(LastPos.x, StartPos.x), y = min(LastPos.y, StartPos.y);
 
-		if (DragMoved)
+		if (Resizing)
+		{
+			// 缩放结束：清掉边缘状态，但保留选区与锁定集合，方便接着拖或再次缩放
+			EndChooseResize();
+		}
+		else if (DragMoved)
 		{
 			// 拖动结束：结算图片的累积位移并把当前选区作为下一轮拖动基准，
 			// 保留选区，不再重新框选
@@ -5750,13 +6145,33 @@ void ChooseMain(RenWin& window)
 			// 这样「慢按 + 划一下」永远得到的是笔迹选区，不会被图片劫持；
 			// 而快速点一下仍然是对图片的点选（见下方短按分支）。
 			SetChooseRect({ x, y }, { w, h });
+
+			//设置动画
+			for (int i = 0; i < 3; i++)
+			{
+				IconOffsetY[i].SetAnimationStartValue(-WindowSize.y * 0.05f);
+				IconOffsetY[i].SetAnimation(0, 30);
+
+				IconAlpha[i].SetAnimationStartValue(0);
+				IconAlpha[i].SetAnimation(255, 30);
+			}
 		}
-		else if (DownClock > 0 && DownClock <= 15 && PendingHitImage >= 0)
+		else if (DownClock > 0 && DownClock <= 15 && PendingHitImage >= 0 && !WriteCamera::EnableWriteCamera)
 		{
 			// 短按（按下时长小于 15fps）且按下瞬间命中图片 → 判定为选中该图片。
 			// 注意用的是按下帧缓存的 PendingHitImage，而不是抬手时重新做一次命中：
 			// 抬手时鼠标可能已经小幅移动，重新命中会把「点图片」误判成「点空白」。
 			SetChooseImage(PendingHitImage);
+
+			//设置动画
+			for (int i = 0; i < 3; i++)
+			{
+				IconOffsetY[i].SetAnimationStartValue(-WindowSize.y * 0.05f);
+				IconOffsetY[i].SetAnimation(0, 30);
+
+				IconAlpha[i].SetAnimationStartValue(0);
+				IconAlpha[i].SetAnimation(255, 30);
+			}
 		}
 		else if (DownClock > 0 && w <= 0 && h <= 0)
 		{
@@ -5770,6 +6185,7 @@ void ChooseMain(RenWin& window)
 
 		StartPos = { -1, -1 };
 		DragMoved = false;
+		Resizing = false;
 		DownClock = 0;
 	}
 
@@ -5800,7 +6216,7 @@ void ChooseMain(RenWin& window)
 		}
 
 		XGraph::SetFillColor(Color::Transparent);
-		XGraph::LineShape::SetLineWidth(lw);
+		XGraph::LineShape::SetLineWidth(lw * 3);
 
 		if (imageChosen && GetCurPage().Images[ChooseImageIndex].rote % 360 != 0)
 		{
@@ -5848,6 +6264,90 @@ void ChooseMain(RenWin& window)
 		else
 		{
 			XGraph::RectangleShape::Rect(viewPos.x, viewPos.y, viewSize.x, viewSize.y, window);
+
+			//绘制按钮
+			static IMAGE Icon[3];
+			static bool init = false;
+			if (!init)
+			{
+				init = true;
+
+				wstring FileName[3] = { L"Ensure.dll",L"Copy.dll", L"Del.dll" };
+
+				for(int i = 0;i<3;i++)
+				{
+					XImage::NewImage(Icon[i],ImgPath + L"Choose\\" + FileName[i]);
+				}
+			}
+
+			static int Size = WindowSize.x / 30;
+			static float Scale = Size / 512.0;
+			int y = viewPos.y + viewSize.y * 1.02;
+
+			// 按钮可点击的前提：本次手势已经结束（抬手帧）、且期间没有发生拖动或缩放。
+			// 若不做这层过滤，拖动选区经过按钮位置抬手时会误触发按钮功能。
+			const bool btnClickable = !DragMoved && !Resizing;
+			const Vector2i btnMouse = XMsg::MouseMsg::GetMousePosWindow();
+
+			for (int i = 0; i < 3; i++)
+			{
+				if (i == 0)
+				{
+					IconOffsetY[i].UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
+					IconAlpha[i].UpdateAnimation(XEase::EaseBasic::easeOut, 2);
+				}
+				else if(IconAlpha[i - 1].frame > 3)
+				{
+					IconOffsetY[i].UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
+					IconAlpha[i].UpdateAnimation(XEase::EaseBasic::easeOut, 2);
+				}
+
+				int x = viewPos.x + viewSize.x - Size - viewSize.x * 0.1 - Size * 1.1 * i;
+
+				// 绘制位置（含入场位移）同时作为点击判定区域，保证「看到的」就是「点得到的」
+				const int iconY = y + static_cast<int>(IconOffsetY[i].value);
+
+				Icon[i].color.a = IconAlpha[i].value;
+				XImage::PutScaleImage(Icon[i], x, iconY, Scale, Scale, window);
+
+				if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft) &&
+					btnMouse.x >= x && btnMouse.x <= x + Size &&
+					btnMouse.y >= iconY && btnMouse.y <= iconY + Size)
+				{
+					// 图标顺序：0=确认(Ensure) 1=复制(Copy) 2=删除(Del)
+					switch (i)
+					{
+					case 0:
+						// 确认：先把拖动累积的位移结算到数据上，再收起选区。
+						// 顺序不能反，否则未结算的位移会在下一次拖动时叠加导致内容跳动。
+						EndChooseDrag();
+						ResetChoose();
+						break;
+
+					case 1:
+						// 复制：副本错位一小段距离，并把选区/锁定集合同步到副本上
+						CopyChooseRect();
+
+						// 复制不改变用户的选择意图，选区必须继续有效。
+						// 抬手帧若不做拦截会落入下方「原地点击空白 → ResetChoose」分支，
+						// 表现为「一复制选中就消失」。置 DragMoved 让抬手走 EndChooseDrag：
+						// 既不清选区、也不触发新的框选。
+						DragMoved = true;
+						break;
+
+					case 2:
+						// 删除：笔迹以整页快照入栈，可一次撤销；图片按下标移除
+						DelChooseRect();
+						break;
+
+					default:
+						break;
+					}
+
+					// 同一次手势只响应一个按钮，命中后不再继续判定其余按钮
+					break;
+				}
+			}
 		}
 	}
 }
