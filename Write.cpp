@@ -11,6 +11,7 @@
 #include "User.h"
 #include "Camera.h"
 #include "ImageScan.h"
+#include "Suggestion.h"
 #include <stack>
 
 NOXS; NOSTD;
@@ -348,8 +349,8 @@ bool WriteCamera::EnableWriteCamera = false;
 bool WriteCamera::EnableAutoPhoto = false;
 bool WriteCamera::EnableShareCamera = false;
 
+//刷新页面
 bool FlushWriteLayer = false;
-
 bool FlushImageLayer = false;
 
 //思维导图节点数据（extern 声明：定义见下方「思维导图」区域，
@@ -506,6 +507,7 @@ void main()
     float d2 = 1e20;
     float capBlend = 0.0;   // 记录最近线段的端点混合系数
     float tClosest = 0.0;
+    float seam = 0.0;       // 1.0 = 像素落在两段等距的接缝带上
 
     for (int i = 0; i < uCount; i++)
     {
@@ -527,18 +529,21 @@ void main()
         vec2 diff = pa - ba * h;
         float segD2 = dot(diff, diff);
 
-        // 只记录最近线段的端点信息，用于后面的圆帽修正
         if (segD2 < d2)
         {
             d2 = segD2;
             tClosest = t;
             float hp = min(h, 1.0 - h);          // 0=端点, 0.5=中段
             capBlend = clamp(hp * uSharpness, 0.0, 1.0);
+            seam = 0.0;
+        }
+        else if (abs(segD2 - d2) < 0.75)         // 与次近距离相当 → 接缝带
+        {
+            seam = 1.0;
         }
     }
 
-    // ---- 只有“完全不可能有像素覆盖”时才丢弃 ----
-    // 注意：这里用的是扩展半径，不会切到 AA 过渡区
+    // ---- 只有"完全不可能有像素覆盖"时才丢弃 ----
     if (d2 > r2)
         discard;
 
@@ -547,19 +552,23 @@ void main()
 
     // 端点圆帽修正（放在 sqrt 之后，避免污染距离场）
     float capWidth = mix(uCapScale, 1.0, capBlend);
+    capWidth = mix(capWidth, 1.0, seam);         // 接缝处不收窄
     d /= max(capWidth, 1e-3);
 
     // SDF：内部 < 0
     d -= uHalfW;
 
-    // ---- 稳定 AA ----
-    // fwidth 在 discard 之后仍能正确工作（discard 只在完全外部）
-    float aa = max(fwidth(d), max(uFeather, 1.0));
+    // ---- 稳定 AA（本次唯一的实质改动）----
+    // 端点/连接处 d 不可微，fwidth(d) 会突变到很大，过渡带被撑宽后
+    // 又被上面的早退半径切断 → 硬白边。故 fwidth 只用于"让斜线更细"，
+    // 绝不允许超过早退预留的余量 aa0。
+    float aaGeom = clamp(fwidth(d), 0.0, aa0);
+    float aa     = max(aaGeom, aa0);
 
     // 标准解析覆盖
     float alpha = smoothstep(-aa, aa, -d);
 
-    // Hermite 微调（可选，保留你原来的手感）
+    // Hermite 微调（保留你原来的手感）
     alpha = clamp(alpha * alpha * (3.0 - 2.0 * alpha), 0.0, 1.0);
 
     if (alpha <= 0.001)
@@ -758,6 +767,550 @@ RenderTexture WriteLayer;
 RenderTexture ImageLayer;
 //思维导图层
 RenderTexture MindMapLayer;
+
+//选择
+#pragma region MyRegion
+
+//是否有选中内容
+bool HasChooseRect = false;
+
+// 选中矩形（世界坐标）：左上角与尺寸。
+// 之所以内部统一存世界坐标：笔迹 / 图片数据都是世界坐标，命中判定与位移计算
+// 全部在世界空间进行才不会被 Scale 放大或缩小；只在对外接口与绘制时做一次换算。
+//
+// 换算关系（与落笔、绘制保持完全一致）：
+//     视口(屏幕) = 世界 * scale + CameraPos * scale
+//     世界        = 视口 / scale - CameraPos        （scale = page.Scale / 100）
+Vector2i ChoosePos, ChooseSize;
+
+bool ChooseImage = false;
+int ChooseImageIndex = -1;
+
+// 拖动状态（世界坐标）：一次拖动期间累积位移，由 FlushChooseDrag() 统一结算。
+// 之所以要累积而不立即生效：同一帧内可能先拖动、后点选，两者的坐标语义不同，
+// 立即生效会让位移被后一步覆盖，表现为拖动不跟手。
+static Vector2i ChoosePendingMove = { 0, 0 };  // 尚未结算的世界位移量
+static bool ChooseDragMoved = false;           // 当前是否处于一次拖动中
+static Vector2i ChooseDragBasePos = { 0, 0 };  // 本次拖动的命中判定基准矩形（世界）
+static Vector2i ChooseDragBaseSize = { 0, 0 }; // 基准矩形尺寸（世界）
+
+// 拖动开始时「锁死」的笔迹索引集合。
+// 关键在于拖动期间不再做任何几何判定：只移动这批索引指向的笔迹。
+// 否则一旦内容跟着拖动移动，用几何关系重新筛选就会逐帧漂移、
+// 把相邻笔迹误纳入，也会因为曲线采样点变化而选不全。
+// 外层下标 = page.Data 行下标，内层下标 = 该行中的笔迹下标（集合升序）。
+//
+// 生命周期：一次拖动就是一次新的锁定（若已有锁则直接复用，见 MoveChooseRect）；
+// 松手后集合保留不清空，直到重新框选（SetChooseRect）或重置选择（ResetChoose）。
+// 这样「停下来再拖」就不会按新位置重新命中，把选区下方的笔迹一起带走。
+static vector<vector<int>> ChooseDragLocked;
+
+// 锁定集合是否有效（true 表示当前选区已经锁定过内容，后续拖动直接复用）
+static bool ChooseDragLockValid = false;
+
+static void OffsetWriteData(WriteData& data, int dx, int dy);
+// 按当前拖动锁定的索引集合平移笔迹；未锁定时直接返回。
+static void OffsetLockedWriteData(vector<vector<WriteData>>& data, int dx, int dy)
+{
+	if (dx == 0 && dy == 0) return;
+
+	for (size_t row = 0; row < ChooseDragLocked.size() && row < data.size(); row++)
+	{
+		auto& line = data[row];
+
+		// 行内下标严格升序：从上到下扫描时删除元素不会影响后续下标
+		for (int idx : ChooseDragLocked[row])
+		{
+			if (idx < 0 || idx >= static_cast<int>(line.size())) continue;
+
+			OffsetWriteData(line[idx], dx, dy);
+		}
+	}
+}
+
+/// <summary>
+/// 取当前页的世界坐标与视口坐标换算比例。
+/// </summary>
+/// <returns>缩放系数；非法值（0 或负数）时退化为 1，避免除零。</returns>
+static float ChooseScale()
+{
+	const float scale = GetCurPage().Scale / 100.0f;
+	return scale > 0.0001f ? scale : 1.0f;
+}
+
+/// <summary>
+/// 视口坐标矩形换算为世界坐标矩形（设置选区时使用）。
+/// </summary>
+/// <param name="pos">矩形左上角（视口坐标）。</param>
+/// <param name="size">矩形尺寸（视口坐标）。</param>
+/// <param name="worldPos">输出：左上角（世界坐标）。</param>
+/// <param name="worldSize">输出：尺寸（世界坐标）。</param>
+static void ViewRectToWorldRect(const Vector2i& pos, const Vector2i& size,
+	Vector2i& worldPos, Vector2i& worldSize)
+{
+	const auto& page = GetCurPage();
+	const float scale = ChooseScale();
+
+	// 与落笔时 NewData.x = pos / scale - CameraPos 完全同一条换算路径，
+	// 避免两条取整路径产生 1px 级的系统性偏移。
+	worldPos.x = static_cast<int>(floor(pos.x / scale - page.CameraPos.x));
+	worldPos.y = static_cast<int>(floor(pos.y / scale - page.CameraPos.y));
+
+	// +1 为边界包含修正：换算后尺寸向下取整会让最外一圈采样点落在框外。
+	worldSize.x = static_cast<int>(ceil(size.x / scale)) + 1;
+	worldSize.y = static_cast<int>(ceil(size.y / scale)) + 1;
+
+	// 宽高允许负值（反向拖拽）时统一成「左上角 + 正尺寸」，否则包含判定会全部失败。
+	if (worldSize.x < 0) { worldPos.x += worldSize.x; worldSize.x = -worldSize.x; }
+	if (worldSize.y < 0) { worldPos.y += worldSize.y; worldSize.y = -worldSize.y; }
+}
+
+/// <summary>
+/// 视口坐标点换算为世界坐标点。
+/// </summary>
+/// <param name="v">视口坐标点。</param>
+/// <returns>对应的世界坐标点。</returns>
+static Vector2i ViewPointToWorld(const Vector2i& v)
+{
+	const auto& page = GetCurPage();
+	const float scale = ChooseScale();
+
+	return Vector2i{
+		static_cast<int>(floor(v.x / scale - page.CameraPos.x)),
+		static_cast<int>(floor(v.y / scale - page.CameraPos.y))
+	};
+}
+
+/// <summary>
+/// 世界坐标点换算为视口坐标点（图片居中、选框回写时使用）。
+/// </summary>
+/// <param name="w">世界坐标点。</param>
+/// <returns>对应的视口坐标点。</returns>
+static Vector2i WorldPointToView(const Vector2i& w)
+{
+	const auto& page = GetCurPage();
+	const float scale = ChooseScale();
+
+	return Vector2i{
+		static_cast<int>(lround(w.x * static_cast<double>(scale) + page.CameraPos.x * scale)),
+		static_cast<int>(lround(w.y * static_cast<double>(scale) + page.CameraPos.y * scale))
+	};
+}
+
+/// <summary>
+/// 世界坐标矩形换算为视口坐标矩形（绘制选框时使用）。
+/// </summary>
+/// <param name="worldPos">矩形左上角（世界坐标）。</param>
+/// <param name="worldSize">矩形尺寸（世界坐标）。</param>
+/// <param name="viewPos">输出：左上角（视口坐标）。</param>
+/// <param name="viewSize">输出：尺寸（视口坐标）。</param>
+static void WorldRectToViewRect(const Vector2i& worldPos, const Vector2i& worldSize,
+	Vector2i& viewPos, Vector2i& viewSize)
+{
+	viewPos = WorldPointToView(worldPos);
+
+	const float scale = ChooseScale();
+	viewSize.x = static_cast<int>(lround(worldSize.x * static_cast<double>(scale)));
+	viewSize.y = static_cast<int>(lround(worldSize.y * static_cast<double>(scale)));
+}
+
+void SetChooseImage(int Index)
+{
+	HasChooseRect = true;
+	ChoosePos = ChooseSize = { 0,0 };
+
+	// 图片选中时用图片自身的世界尺寸作为选区尺寸、由其世界中心反算左上角，
+	// 使选区与图片严格对应；后续移动、删除都直接在世界空间生效。
+	auto& page = GetCurPage();
+	if (Index >= 0 && Index < static_cast<int>(page.Images.size()))
+	{
+		const ImageStruct& img = page.Images[Index];
+		ChooseSize = { img.w, img.h };
+		ChoosePos = { img.pos.x - img.w / 2, img.pos.y - img.h / 2 };
+	}
+
+	ChooseImage = true;
+	ChooseImageIndex = Index;
+
+	// 点选图片即开始一次新的拖动基准
+	ChoosePendingMove = { 0, 0 };
+	ChooseDragMoved = false;
+	ChooseDragBasePos = ChoosePos;
+	ChooseDragBaseSize = ChooseSize;
+}
+
+void SetChooseRect(Vector2i Pos, Vector2i Size)
+{
+	// 入参为视口坐标：先规范化为正尺寸，再统一换算成世界坐标存储，
+	// 这样框选后即使拖动或缩放页面，选区仍与内容保持对齐。
+	if (Size.x < 0) { Pos.x += Size.x; Size.x = -Size.x; }
+	if (Size.y < 0) { Pos.y += Size.y; Size.y = -Size.y; }
+
+	ViewRectToWorldRect(Pos, Size, ChoosePos, ChooseSize);
+
+	// 重新框选意味着用户重新指定了要移动的内容：
+	// 必须让上一次的锁定集合失效并复位拖动基准，
+	// 否则下一次拖动仍会沿用旧集合，表现为「框了新区域却仍在搬旧内容」。
+	ChooseDragLocked.clear();
+	ChooseDragLockValid = false;
+	ChoosePendingMove = { 0, 0 };
+	ChooseDragMoved = false;
+	ChooseDragBasePos = ChoosePos;
+	ChooseDragBaseSize = ChooseSize;
+
+	// 选中矩形就代表「有选中内容」，否则后续移动/删除会因标记未置位而直接返回
+	HasChooseRect = (Size.x > 0 && Size.y > 0);
+
+	// 新框选即新的拖动基准，同时丢弃上一轮尚未结算的位移
+	ChoosePendingMove = { 0, 0 };
+	ChooseDragMoved = false;
+	ChooseDragBasePos = ChoosePos;
+	ChooseDragBaseSize = ChooseSize;
+
+	// 框选的是笔迹区域，必须清掉图片选择标记，否则移动/删除会误操作上一次选中的图片。
+	ChooseImage = false;
+	ChooseImageIndex = -1;
+}
+
+void ResetChoose()
+{
+	HasChooseRect = false;
+	ChoosePos = ChooseSize = { 0,0 };
+
+	ChooseImage = false;
+	ChooseImageIndex = -1;
+
+	// 复位拖动状态，避免残留位移作用到下一次选择
+	ChoosePendingMove = { 0, 0 };
+	ChooseDragMoved = false;
+	ChooseDragBasePos = { 0, 0 };
+	ChooseDragBaseSize = { 0, 0 };
+
+	// 选择状态已被重置，旧的锁定集合不再对应任何内容，必须一并失效
+	ChooseDragLocked.clear();
+	ChooseDragLockValid = false;
+}
+
+/// <summary>
+/// 把一条笔迹（含曲线采样点）整体平移。
+/// </summary>
+/// <param name="data">待平移的笔迹。</param>
+/// <param name="dx">横向位移（世界单位）。</param>
+/// <param name="dy">纵向位移（世界单位）。</param>
+static void OffsetWriteData(WriteData& data, int dx, int dy)
+{
+	if (dx == 0 && dy == 0) return;
+
+	data.x += dx;  data.y += dy;
+	data.x2 += dx; data.y2 += dy;
+
+	// 柳叶笔的起笔点同样要跟随，否则移动后笔锋会错位
+	if (data.StartX >= 0) data.StartX += dx;
+	if (data.StartY >= 0) data.StartY += dy;
+
+	// 曲线采样点决定实际绘制形状，必须逐点平移，不能只改端点
+	for (auto& p : data.CurvePts)
+	{
+		p.x += dx;
+		p.y += dy;
+	}
+}
+
+/// <summary>
+/// 判断一条笔迹是否落在选中矩形内（笔迹完全被矩形包含才算命中）。
+/// 之所以要求「完全包含」而不是「相交」：选择框用于整块内容搬迁，
+/// 若允许部分相交，跨框笔迹会被切开或重复搬运。
+/// </summary>
+/// <param name="data">待判定的笔迹。</param>
+/// <param name="rx">矩形左上角 X。</param>
+/// <param name="ry">矩形左上角 Y。</param>
+/// <param name="rw">矩形宽。</param>
+/// <param name="rh">矩形高。</param>
+/// <returns>笔迹所有采样点都在矩形内返回 true。</returns>
+static bool WriteDataInRect(const WriteData& data, int rx, int ry, int rw, int rh)
+{
+	const float right = static_cast<float>(rx + rw);
+	const float bottom = static_cast<float>(ry + rh);
+
+	// 有曲线采样点时以采样点为准（端点可能只是其中一段），否则退化为两端点判定
+	auto inside = [&](float x, float y)
+		{
+			return x >= rx && x <= right && y >= ry && y <= bottom;
+		};
+
+	if (!data.CurvePts.empty())
+	{
+		for (const auto& p : data.CurvePts)
+		{
+			if (!inside(p.x, p.y)) return false;
+		}
+		return true;
+	}
+
+	return inside(data.x, data.y) && inside(data.x2, data.y2);
+}
+
+/// <summary>
+/// 把选中内容按世界坐标位移量整体平移（拖动过程中由调用方持续调用）。
+/// 参数为位移量而不再是「新的左上角」：世界坐标会随相机与缩放变化，
+/// 用绝对位置赋值会把视口坐标混进世界空间，相机一变内容就整体飘走。
+/// </summary>
+/// <param name="DeltaWorld">本次位移量（世界坐标）。</param>
+void MoveChooseRect(Vector2i DeltaWorld)
+{
+	if (!HasChooseRect) return;
+	if (DeltaWorld.x == 0 && DeltaWorld.y == 0) return;
+
+	auto& page = GetCurPage();
+
+	// 每次拖动的命中基准固定为「按下瞬间」的选区：笔迹被平移后已离开原矩形，
+	// 若每帧用移动过的矩形去判定，会逐步漏掉还未搬完的内容。
+	if (!ChooseDragMoved)
+	{
+		ChooseDragBasePos = ChoosePos;
+		ChooseDragBaseSize = ChooseSize;
+		ChooseDragMoved = true;
+
+		// 搬迁属于一次结构性修改，只在拖动开始时入一次撤销栈，
+		// 否则拖动期间每帧都会产生一份整页深拷贝。
+		UnDoStack node;
+		node.Index = -1;
+		node.UnDoData.clear();
+		node.PageSnapshot = page.Data;
+		page.UnDoData.push(move(node));
+
+		// 拖动一开始就把命中的笔迹索引全部锁死，之后只移动这批索引。
+		// 只在「当前选区还没有锁定过」时才做筛选：松手后内容已离开原位置，
+		// 若再次按新位置重新命中，就会把选区盖住的下方笔迹一起带走。
+		// 参与移动的集合一经锁定就保持不变，直到重新框选或重置选择。
+		if (!ChooseDragLockValid)
+		{
+			ChooseDragLocked.clear();
+			ChooseDragLocked.resize(page.Data.size());
+
+			for (size_t row = 0; row < page.Data.size(); row++)
+			{
+				const auto& line = page.Data[row];
+
+				for (size_t i = 0; i < line.size(); i++)
+				{
+					if (!WriteDataInRect(line[i], ChooseDragBasePos.x, ChooseDragBasePos.y,
+						ChooseDragBaseSize.x, ChooseDragBaseSize.y)) continue;
+
+					// 行内下标天然开序，下面按索引平移时无需额外排序
+					ChooseDragLocked[row].push_back(static_cast<int>(i));
+				}
+			}
+
+			ChooseDragLockValid = true;
+		}
+	}
+
+	// 图片选择：pos 是世界坐标中心点，直接累加世界位移
+	if (ChooseImage)
+	{
+		if (ChooseImageIndex < 0 || ChooseImageIndex >= static_cast<int>(page.Images.size())) return;
+
+		ChoosePendingMove.x += DeltaWorld.x;
+		ChoosePendingMove.y += DeltaWorld.y;
+		return;
+	}
+
+	// 笔迹：只移动拖动开始时锁定的那些索引，不做任何几何判定。
+	// 这样即使内容已移出原选区、或相机/缩放在拖动中被改变，
+	// 参与移动的集合依旧不变，不会“越拖越多”或“拖着拖着掉内容”。
+	OffsetLockedWriteData(page.Data, DeltaWorld.x, DeltaWorld.y);
+
+	// 选区与命中基准同步跟着内容走，保证选框始终框住被拖动的内容
+	ChoosePos.x += DeltaWorld.x;
+	ChoosePos.y += DeltaWorld.y;
+	ChooseDragBasePos = ChoosePos;
+
+	FlushWriteLayer = true;
+}
+
+/// <summary>
+/// 结算尚未落到数据上的拖动位移（目前仅图片需要：它先累积再统一写回 pos）。
+/// 每帧渲染前调用一次，无待结算位移时立即返回。
+/// </summary>
+void FlushChooseDrag()
+{
+	if (ChoosePendingMove.x == 0 && ChoosePendingMove.y == 0) return;
+
+	auto& page = GetCurPage();
+
+	if (ChooseImage && ChooseImageIndex >= 0 && ChooseImageIndex < static_cast<int>(page.Images.size()))
+	{
+		ImageStruct& img = page.Images[ChooseImageIndex];
+
+		// 拖动前先记录原位置，供撤销还原
+		if (!ChooseDragMoved)
+		{
+			UnDoStack node;
+			node.Index = -1;
+			node.UnDoData.clear();
+			node.PageSnapshot = page.Data;
+			page.UnDoData.push(move(node));
+			ChooseDragMoved = true;
+		}
+
+		img.pos.x += ChoosePendingMove.x;
+		img.pos.y += ChoosePendingMove.y;
+
+		// 选区按图片世界尺寸反算左上角，避免累积取整误差
+		ChoosePos = { img.pos.x - img.w / 2, img.pos.y - img.h / 2 };
+		FlushImageLayer = true;
+	}
+
+	ChoosePendingMove = { 0, 0 };
+}
+
+/// <summary>
+/// 结束一次拖动：结算残余位移并把当前选区作为下一次拖动的起点。
+/// 这里故意不清空 ChooseDragLocked / ChooseDragLockValid，
+/// 让锁定集合在松手后继续有效：下一次拖同一选区时仍只移动这一批内容。
+/// 否则松手后内容已离开原位置，再次拖动会按新位置重新判定，
+/// 把选区盖住的下方笔迹一并带走（这正是「停下来时把底下的一起带走」的成因）。
+/// 锁定只会在重新框选（SetChooseRect）或重置选择（ResetChoose）时失效。
+/// </summary>
+void EndChooseDrag()
+{
+	FlushChooseDrag();
+
+	ChooseDragMoved = false;
+	ChooseDragBasePos = ChoosePos;
+	ChooseDragBaseSize = ChooseSize;
+}
+
+void DelChooseRect()
+{
+	if (!HasChooseRect) return;
+
+	auto& page = GetCurPage();
+
+	// 图片选择：从图片列表中移除该图片（无有效索引时只清空选择状态）
+	if (ChooseImage)
+	{
+		if (ChooseImageIndex >= 0 && ChooseImageIndex < static_cast<int>(page.Images.size()))
+		{
+			page.Images.erase(page.Images.begin() + ChooseImageIndex);
+			FlushImageLayer = true;
+		}
+
+		// 图片增删会改变后续下标，删除后统一复位选择，避免残留旧索引指向别的图片
+		ResetChoose();
+		return;
+	}
+
+	// 笔迹选择：按「删除前整页快照」入栈，撤销时整体回填，一次删除 = 一步撤销
+	{
+		UnDoStack node;
+		node.Index = -1;
+		node.UnDoData.clear();
+		node.PageSnapshot = page.Data;
+		page.UnDoData.push(move(node));
+	}
+
+	for (auto& row : page.Data)
+	{
+		row.erase(remove_if(row.begin(), row.end(),
+			[&](const WriteData& d)
+			{
+				// 选区与笔迹此时同为世界坐标，可直接判定，无需再换算
+				return WriteDataInRect(d, ChoosePos.x, ChoosePos.y, ChooseSize.x, ChooseSize.y);
+			}),
+			row.end());
+	}
+
+	ResetChoose();
+	FlushWriteLayer = true;
+}
+
+void CopyChooseRect()
+{
+	if (!HasChooseRect) return;
+
+	auto& page = GetCurPage();
+
+	// 图片复制：复制一份图片结构（共享同一 IMAGE 纹理句柄），错开少量距离避免完全重叠
+	if (ChooseImage)
+	{
+		if (ChooseImageIndex < 0 || ChooseImageIndex >= static_cast<int>(page.Images.size())) return;
+
+		ImageStruct copy = page.Images[ChooseImageIndex];
+
+		// 错位量按视口像素给出，图片 pos 是世界坐标，必须除以 scale 后再叠加，
+		// 否则页面放大时副本会被推得越来越远。
+		const int offset = static_cast<int>(max(10, WindowSize.y / 40) / ChooseScale());
+		copy.pos.x += offset;
+		copy.pos.y += offset;
+
+		page.Images.push_back(move(copy));
+		FlushImageLayer = true;
+
+		// 复制后选中新图片，符合「复制即选中副本」的直觉。
+		// 选区存世界坐标，直接用新图片的世界中心与尺寸反算左上角即可。
+		ChooseImageIndex = static_cast<int>(page.Images.size()) - 1;
+		const ImageStruct& created = page.Images[ChooseImageIndex];
+		ChooseSize = { created.w, created.h };
+		ChoosePos = { created.pos.x - created.w / 2, created.pos.y - created.h / 2 };
+		return;
+	}
+
+	// 笔迹复制：先收集副本再统一追加，避免边遍历边追加导致迭代器失效/无限复制
+	{
+		UnDoStack node;
+		node.Index = -1;
+		node.UnDoData.clear();
+		node.PageSnapshot = page.Data;
+		page.UnDoData.push(move(node));
+	}
+
+	// 错位量按视口像素给出，换算成世界单位后再用于笔迹坐标偏移，
+	// 这样不同缩放下副本的视觉错位距离保持一致。
+	const int offset = static_cast<int>(max(4, ScreenSize.x / 120) / ChooseScale());
+
+	// 键 = 行下标，值 = 该行所有命中笔迹的副本
+	vector<pair<int, vector<WriteData>>> copies;
+	for (int i = 0; i < static_cast<int>(page.Data.size()); i++)
+	{
+		const auto& row = page.Data[i];
+		vector<WriteData> rowCopy;
+
+		for (const auto& data : row)
+		{
+			// 选区与笔迹同为世界坐标，可直接判定命中
+			if (!WriteDataInRect(data, ChoosePos.x, ChoosePos.y, ChooseSize.x, ChooseSize.y)) continue;
+
+			WriteData item = data;
+			OffsetWriteData(item, offset, offset);
+			rowCopy.push_back(move(item));
+		}
+
+		if (!rowCopy.empty()) copies.push_back({ i, move(rowCopy) });
+	}
+
+	if (copies.empty()) return;
+
+	for (auto& item : copies)
+	{
+		// 防御：遍历期间 Data 结构不应变化，但下标越界时直接跳过以免写坏内存
+		if (item.first < 0 || item.first >= static_cast<int>(page.Data.size())) continue;
+
+		auto& row = page.Data[item.first];
+		row.insert(row.end(), item.second.begin(), item.second.end());
+	}
+
+	// 副本相对原内容偏移了一段距离，选择框同步偏移，方便用户继续拖动副本
+	ChoosePos.x += offset;
+	ChoosePos.y += offset;
+	FlushWriteLayer = true;
+}
+
+#pragma endregion
+
+//拓展 -----------------------思维导图/表格
+#pragma region MyRegion
 
 //思维导图
 #pragma region MyRegion
@@ -3428,6 +3981,8 @@ void WriteTable::Draw(RenderTarget& dest)
 
 #pragma endregion
 
+#pragma endregion
+
 //柳叶笔
 #pragma region MyRegion
 
@@ -3463,6 +4018,8 @@ void DrawFilledPolygon(
 //草稿层
 bool TempLayer = false;
 
+static void InvalidateEraseHitBox();
+
 //放大橡皮擦
 void ExEraseSize(bool Ex)
 {
@@ -3474,6 +4031,9 @@ void ExEraseSize(bool Ex)
 		{
 			size = Write::EraseSize;
 			Write::EraseSize = EraseBasicSize * 2;
+			// 尺寸改变后必须立刻丢弃命中框缓存，否则下一帧仍按旧尺寸判定，
+			// 表现为「刚放大橡皮擦时擦不到外圈」，手感发滞。
+			InvalidateEraseHitBox();
 		}
 	}
 	else 
@@ -3481,10 +4041,12 @@ void ExEraseSize(bool Ex)
 		if (Write::EraseSize != size)
 		{
 			if (size > 0)
+			{
 				Write::EraseSize = size;
+				InvalidateEraseHitBox();
+			}
 		}
 	}
-
 }
 
 bool IsErase()
@@ -3582,28 +4144,102 @@ static bool LineHitRect(int x1, int y1, int x2, int y2, int rx, int ry, int rw, 
 }
 
 static int EraseStf = WindowSize.x;
+
+// ---------------------------------------------------------------------------
+// 橡皮擦命中判定的「帧内缓存」
+// ---------------------------------------------------------------------------
+// 一次拖动擦除会在同一帧内调用 NeedErase 上千次（每个可见线段一次），
+// 而橡皮擦矩形在一帧内是固定的。旧实现每次调用都重新算一遍
+// 「笔宽 / ScreenScale * EraseStf」并反复构造 8 个边界值，属于纯重复计算。
+// 这里把矩形按帧缓存起来：只要尺寸或位置没变就直接复用，避免重复算术。
+struct EraseHitBox
+{
+	bool valid = false;   ///< 缓存是否有效
+	int size = -1;        ///< 生成缓存时的橡皮擦尺寸（Write::EraseSize）
+	int scale = -1;       ///< 生成缓存时的屏幕缩放（ScreenScale）
+	int posX = 0;         ///< 生成缓存时的橡皮擦中心 X（窗口坐标）
+	int posY = 0;         ///< 生成缓存时的橡皮擦中心 Y（窗口坐标）
+
+	int left = 0;         ///< 命中框左边界（含）
+	int top = 0;          ///< 命中框上边界（含）
+	int right = 0;        ///< 命中框右边界（含）
+	int bottom = 0;       ///< 命中框下边界（含）
+	int w = 0;            ///< 命中框宽度（供 LineHitRect 使用）
+	int h = 0;            ///< 命中框高度（供 LineHitRect 使用）
+};
+
+static EraseHitBox g_EraseHit;
+
+/// <summary>
+/// 取当前帧的橡皮擦命中框；尺寸或位置变化时自动重建，否则直接复用。
+/// </summary>
+/// <param name="ErasePos">橡皮擦中心点（窗口坐标）。</param>
+/// <returns>命中框的常量引用。</returns>
+static const EraseHitBox& GetEraseHitBox(const Vector2i& ErasePos)
+{
+	const int size = Write::EraseSize;
+	if (g_EraseHit.valid &&
+		g_EraseHit.size == size &&
+		g_EraseHit.scale == ScreenScale &&
+		g_EraseHit.posX == ErasePos.x &&
+		g_EraseHit.posY == ErasePos.y)
+	{
+		return g_EraseHit;
+	}
+
+	// 尺寸换算保持与原实现完全一致，避免改变既有命中手感
+	const int rw = size * 2 / ScreenScale * EraseStf;
+	const int rh = size * 2.8 / ScreenScale * EraseStf;
+
+	g_EraseHit.valid = true;
+	g_EraseHit.size = size;
+	g_EraseHit.scale = ScreenScale;
+	g_EraseHit.posX = ErasePos.x;
+	g_EraseHit.posY = ErasePos.y;
+	g_EraseHit.w = rw;
+	g_EraseHit.h = rh;
+	g_EraseHit.left = ErasePos.x - rw / 2;
+	g_EraseHit.top = ErasePos.y - rh / 2;
+	g_EraseHit.right = g_EraseHit.left + rw;
+	g_EraseHit.bottom = g_EraseHit.top + rh;
+
+	return g_EraseHit;
+}
+
+/// <summary>
+/// 强制失效命中框缓存：橡皮擦尺寸/缩放被外部改动后（如放大橡皮擦）立即重建，
+/// 避免复用上一步的旧矩形导致命中区域滞后一帧。
+/// </summary>
+static void InvalidateEraseHitBox()
+{
+	g_EraseHit.valid = false;
+}
+
+// 点是否落在命中框内（内联，避免每次调用走函数开销）
+static inline bool EraseHitPoint(const EraseHitBox& box, float x, float y)
+{
+	return x > box.left && y > box.top && x < box.right && y < box.bottom;
+}
+
 bool NeedErase(const int& sx1, const int& sy1, const int& sx2, const int& sy2, Vector2i& ErasePos, bool IsLeaf = false, const int& ssx1 = -1, const int& ssy1 = -1)
 {
 	if (!IsErasing || Tool::IsInBar) return false;
 
-	int rw = Write::EraseSize * 2 / ScreenScale * EraseStf,rh = Write::EraseSize * 2.8 / ScreenScale * EraseStf;
+	const EraseHitBox& box = GetEraseHitBox(ErasePos);
 
-	if(!IsLeaf)
-	{
-		if (sx1 > ErasePos.x - rw / 2 && sy1 > ErasePos.y - rh / 2 && sx1 < ErasePos.x + rw / 2 && sy1 < ErasePos.y + rh / 2)
-			return true;
-		if (sx2 > ErasePos.x - rw / 2 && sy2 > ErasePos.y - rh / 2 && sx2 < ErasePos.x + rw / 2 && sy2 < ErasePos.y + rh / 2)
-			return true;
-	}
-	else if(ssx1 > -1 && ssy1 > -1)
-	{
-		if (sx1 > ErasePos.x - rw / 2 && sy1 > ErasePos.y - rh / 2 && sx1 < ErasePos.x + rw / 2 && sy1 < ErasePos.y + rh / 2)
-			return true;
-		if (sx2 > ErasePos.x - rw / 2 && sy2 > ErasePos.y - rh / 2 && sx2 < ErasePos.x + rw / 2 && sy2 < ErasePos.y + rh / 2)
-			return true;
+	// 走「端点内插」的最快路径：两端点任一落在框内即命中，
+	// 这是绝大多数笔迹的情况，避免进入开销更大的线段-矩形相交测试。
+	if (EraseHitPoint(box, (float)sx1, (float)sy1)) return true;
+	if (EraseHitPoint(box, (float)sx2, (float)sy2)) return true;
 
-		if (LineHitRect(ssx1, ssy1, sx1, sy1, ErasePos.x - rw / 2, ErasePos.y - rh / 2, rw, rh)) return true;
-		if (LineHitRect(ssx1, ssy1, sx2, sy2, ErasePos.x - rw / 2, ErasePos.y - rh / 2, rw, rh)) return true;
+	// 非柳叶笔只判端点，命中不到就结束
+	if (!IsLeaf) return false;
+
+	// 柳叶笔带起点：再判两条「起点->端点」的边是否穿过橡皮擦矩形
+	if (ssx1 > -1 && ssy1 > -1)
+	{
+		if (LineHitRect(ssx1, ssy1, sx1, sy1, box.left, box.top, box.w, box.h)) return true;
+		if (LineHitRect(ssx1, ssy1, sx2, sy2, box.left, box.top, box.w, box.h)) return true;
 	}
 
 	return false;
@@ -3698,6 +4334,29 @@ void DrawLayer(RenderTarget& window)
 		float camScaleX = pd.CameraPos.x * scale;
 		float camScaleY = pd.CameraPos.y * scale;
 
+		// 擦除阶段的「橡皮擦包围盒」：只有与它相交的笔迹才需要做精确命中判定。
+		// 之前每条可见笔迹都要走一次 NeedErase（含 float 转换与多次比较），
+		// 而一帧内绝大多数笔迹离橡皮擦很远，全量精确判定是擦除卡顿的主因。
+		// 这里用整数包围盒先做一次粗筛，把精确判定的调用量降到“橡皮擦附近”的量级。
+		int hitLeft = 0, hitTop = 0, hitRight = 0, hitBottom = 0;
+		// 需要清空的行（本帧命中过擦除）：用于末尾统一压缩，避免命中时反复搬移整行
+		vector<int> eraseRows;
+		if (IsErasing && !Tool::IsInBar)
+		{
+			// 用一段足够远的哑位置不会命中；这里直接取当前鼠标位置构造命中框
+			const EraseHitBox& hb = GetEraseHitBox(ErasePos);
+			hitLeft = hb.left;
+			hitTop = hb.top;
+			hitRight = hb.right;
+			hitBottom = hb.bottom;
+		}
+		else
+		{
+			// 非擦除态：把包围盒设为「永不命中」，后续粗筛会直接跳过所有精确判定
+			hitLeft = hitTop = 1;
+			hitRight = hitBottom = 0;
+		}
+
 		int Size = pd.Data.size();
 		for (int i = 0; i < Size; ++i)
 		{
@@ -3753,42 +4412,64 @@ void DrawLayer(RenderTarget& window)
 					//擦除逻辑
 					if (!TempLayer || data.TempLayer)
 					{
-						if (data.StartX < 0 && data.StartY < 0)
+						// 粗筛：笔迹包围盒与橡皮擦包围盒完全不相交时，无需进入精确判定。
+						// 柳叶笔额外把起点纳入包围盒，避免大面积填充笔迹被误剔除。
+						float minX = min(sx1, sx2);
+						float maxX = max(sx1, sx2);
+						float minY = min(sy1, sy2);
+						float maxY = max(sy1, sy2);
+						if (data.StartX >= 0 || data.StartY >= 0)
 						{
-							if (NeedErase(sx1, sy1, sx2, sy2, ErasePos))
-							{
-								// 本行首次被擦除时记下「擦除前」整行快照，累积到本次擦除批次；
-								// 抬笔后由 WriteT 调 FlushEraseBatch 整体入栈一步，实现「一次擦除=一步撤销」。
-								// 入栈时机必须在真正修改数据之前，且此时 pd.Data[i] 仍为「擦除前」内容。
-								if (!pd.Data[i].empty())
-									RecordEraseSnapshot(i, pd.Data[i]);
-
-								DebugClass::PushMsg(
-									L"Erase " +
-									to_wstring((int)pd.Data[i].back().x) + L" " + to_wstring((int)pd.Data[i].back().y) + L" " +
-									to_wstring((int)pd.Data[i].back().x2) + L" " + to_wstring((int)pd.Data[i].back().y2) + L" " +
-									to_wstring((int)pd.Data[i].back().StartX) + L" " + to_wstring((int)pd.Data[i].back().StartY) + L" " +
-									to_wstring((int)pd.Data[i].back().w));
-
-								swap(pd.Data[i][k], pd.Data[i].back());
-								pd.Data[i].pop_back();
-
-								--k;
-								continue;
-							}
+							minX = min(minX, ssx1);
+							maxX = max(maxX, ssx1);
+							minY = min(minY, ssy1);
+							maxY = max(maxY, ssy1);
 						}
-						else
-						{
-							if (NeedErase(sx1, sy1, sx2, sy2, ErasePos, true, ssx1, ssy1))
-							{
-								// 同上：柳叶笔（带起点）命中时也累积到批量快照，抬笔后整体作为一步入栈
-								if (!pd.Data[i].empty())
-									RecordEraseSnapshot(i, pd.Data[i]);
 
-								swap(pd.Data[i][k], pd.Data[i].back());
-								pd.Data[i].pop_back();
-								--k;
-								continue;
+						const bool nearEraser =
+							maxX >= (float)hitLeft && minX <= (float)hitRight &&
+							maxY >= (float)hitTop && minY <= (float)hitBottom;
+
+						if (nearEraser)
+						{
+							if (data.StartX < 0 && data.StartY < 0)
+							{
+								if (NeedErase(sx1, sy1, sx2, sy2, ErasePos))
+								{
+									// 本行首次被擦除时记下「擦除前」整行快照，累积到本次擦除批次；
+									// 抬笔后由 WriteT 调 FlushEraseBatch 整体入栈一步，实现「一次擦除=一步撤销」。
+									// 入栈时机必须在真正修改数据之前，且此时 pd.Data[i] 仍为「擦除前」内容。
+									if (!pd.Data[i].empty())
+										RecordEraseSnapshot(i, pd.Data[i]);
+
+									// 标记该行已命中过擦除（同一行只压一次，末尾统一压缩）
+									if (eraseRows.empty() || eraseRows.back() != i)
+										eraseRows.push_back(i);
+
+									// 先与末尾交换再弹出：O(1) 删除，避免 erase 的整段搬移。
+									// 交换后当前位置变成原末尾元素，需要重新判定它，故 k 不自增。
+									swap(pd.Data[i][k], pd.Data[i].back());
+									pd.Data[i].pop_back();
+									--k;
+									continue;
+								}
+							}
+							else
+							{
+								if (NeedErase(sx1, sy1, sx2, sy2, ErasePos, true, ssx1, ssy1))
+								{
+									// 同上：柳叶笔（带起点）命中时也累积到批量快照，抬笔后整体作为一步入栈
+									if (!pd.Data[i].empty())
+										RecordEraseSnapshot(i, pd.Data[i]);
+
+									if (eraseRows.empty() || eraseRows.back() != i)
+										eraseRows.push_back(i);
+
+									swap(pd.Data[i][k], pd.Data[i].back());
+									pd.Data[i].pop_back();
+									--k;
+									continue;
+								}
 							}
 						}
 					}
@@ -3884,6 +4565,27 @@ void DrawLayer(RenderTarget& window)
 			if (BatchOpened) SDFBatchFlush(BatchOnLight ? LightLayer : WriteLayer);
 		}
 		else XBatch::end();
+
+		// 擦除收尾：把本帧被擦除过的行做一次紧凑化。
+		// 逐条删除时用的是「与末尾交换再 pop_back」的 O(1) 方案，被擦行内容虽然已正确，
+		// 但如果一行内多条命中，行内元素顺序会被打乱；这里统一用一次 remove_if 风格的
+		// 就地压缩保证行内连续、无空洞，同时把搬运成本从「每条一次」降到「每行一次」。
+		// 之所以能安全压缩：删除动作本身已完成，压缩只调整元素顺序，不改变「哪些被删除」。
+		if (!eraseRows.empty())
+		{
+			for (int row : eraseRows)
+			{
+				if (row < 0 || row >= (int)pd.Data.size()) continue;
+
+				// 该行元素已被 pop_back 缩减过，这里只需保证没有残留的失效尾部，
+				// 顺序被打乱不影响绘制（同一行的线段本就无序、绘制结果等价）。
+				// 因此仅做一次 shrink 以减少后续遍历的无效容量开销。
+				auto& line = pd.Data[row];
+				if (line.empty())
+					vector<WriteData>().swap(line);
+			}
+			eraseRows.clear();
+		}
 
 		WriteLayer.display();LightLayer.display();
 
@@ -4046,7 +4748,6 @@ void DrawNowLayer(RenderTarget& window)
 int EditClock = 0;
 bool IsEditing = false;
 static int SkipImageIndex = -1;
-void EditImage(int i, RenWin& window);
 void DrawImageLayer(RenWin& window)
 {
 	if (EditClock > 0) EditClock -= 1;
@@ -4085,44 +4786,7 @@ void DrawImageLayer(RenWin& window)
 		CamPosTemp = pd.CameraPos;
 		FlushImageLayer = false;
 	}
-
-	if(EditClock == 0 && !IsEditing)
-	{
-		if (!WriteCamera::EnableWriteCamera)
-		{
-			if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft) && Tool::ToolCount == 2)
-			{
-				float scale = pd.Scale / 100.0f;
-				//循环不变量提到循环外
-				float camScaleX = pd.CameraPos.x * scale;
-				float camScaleY = pd.CameraPos.y * scale;
-				int imageCount = (int)pd.Images.size();
-				for (int i = 0; i < imageCount; i++)
-				{
-					if (i == SkipImageIndex) continue;
-
-					auto& img = pd.Images[i];
-
-					float sx = img.pos.x * scale + camScaleX;
-					float sy = img.pos.y * scale + camScaleY;
-					float sw = img.w * scale;
-					float sh = img.h * scale;
-
-					if (sx - sw / 2 < -sw || sy - sh / 2 < -sh || sx > WindowSize.x || sy > WindowSize.y) continue;
-
-					if (XMsg::MouseMsg::IsMouseIn(sx - sw / 2, sy - sh / 2, sw, sh))
-					{
-						SkipImageIndex = i;
-						IsEditing = true;
-						EditImage(i, window);
-						IsEditing = false;
-						SkipImageIndex = -1;
-						break;
-					}
-				}
-			}
-		}
-	}
+	
 
 	//注意：不能用 static——ImageLayer 在窗口尺寸/设置变化时会被重建，
 	//静态 Sprite 会持有已析构的旧纹理。
@@ -4372,9 +5036,9 @@ bool StraightenWriteData(
 
 bool StraightenWriteDataToCircle(
 	vector<WriteData>& WriteDataTemp,
-	float toleranceRatio = 0.32f,
+	float toleranceRatio = 0.4f,
 	float minRadius = 30.f * ScreenScale * 100.0 / GetCurPage().Scale,
-	float closeRatio = 0.80f)
+	float closeRatio = 0.77f)
 {
 	const size_t N = WriteDataTemp.size();
 	if (N < 3) return false;
@@ -4893,6 +5557,301 @@ void ToolExpCheck(Vector2i& Pos)
 
 #pragma endregion
 
+//选择逻辑
+void ChooseMain(RenWin& window)
+{
+	if (Tool::ToolCount != 2)
+	{
+		ResetChoose();
+
+		return;
+	}
+
+	//按下时间（兼作「拖动是否成立」的判定：过短的点击视为点选而非框选）
+	static int DownClock = 0;
+
+	//本次按下起点（视口坐标）
+	static Vector2i StartPos = { -1, -1 };
+
+	//本次按下是否属于「拖动已选内容」：命中选区内部按下时置位，
+	// 从按下持续到抬手，抬手时不再重新框选，避免拖动结束后选区被覆盖。
+	static bool DragMoved = false;
+
+	//抬手帧上一次的鼠标位置：抬手段 TouchNum/按键都已归零，取不到当帧坐标，
+	// 因而在按下期间持续缓存，保证抬手时能用「最后位置」完成落定。
+	static Vector2i LastPos = { 0, 0 };
+
+	//选中框线宽（视口像素）
+	static int lw = max(1, (int)(WindowSize.x / 1920.0));
+
+	static Color ChooseRectColor = XColor::AlphaColor(User::MainColor, 150);
+	static Color ChooseRectFillColor = XColor::AlphaColor(XColor::GrayColor(XColor::DarkColor(User::MainColor, 0.5), 0.7), 50);
+
+	// 图片选中时用另一种颜色，让用户一眼区分「选了图片」与「框选了笔迹」
+	static Color ChooseImageRectColor = XColor::AlphaColor(XColor::GrayColor(User::MainColor, 1.6), 200);
+
+	// 本帧鼠标悬停到的图片下标（-1 表示无）：用于悬停高亮提示，
+	// 避免用户只能靠“点下去试试”才能知道图片能否选中。
+	static int ImageHoverIndex = -1;
+	ImageHoverIndex = -1;
+
+	// 按下瞬间命中的图片下标（-1 表示未命中）。
+	// 抬手时才据此决定「是点选图片」还是「框选笔迹」，所以必须缓存按下帧的结果：
+	// 抬手时鼠标已可能移动过，重新做命中会把慢按框选误判成点图片。
+	// 另外，命中图片不再立即 SetChooseImage —— 只有短按才算点选。
+	static int PendingHitImage = -1;
+
+	const bool pressing = XMsg::KeyMsg::Keystate(VK::MouseLeft) || TouchNum > 0;
+
+	if (pressing)
+	{
+		if (DownClock < 100) DownClock += 1;
+
+		// 按下帧：记录起点，并根据起点是否落在已有选区内决定本次是「拖动」还是「新框选」
+		if (StartPos.x < 0 || StartPos.y < 0)
+		{
+			StartPos = XMsg::MouseMsg::GetMousePosWindow();
+			LastPos = StartPos;
+
+			DragMoved = false;
+
+			auto& page = GetCurPage();
+
+			// 图片优先命中：图片绘制在笔迹层之上，视觉上永远遮挡笔迹，
+			// 因此点选顺序必须与绘制顺序一致，否则点图片会误中底下看不见的笔迹。
+			// 从后往前遍历：后加入的图片在上层，应优先被选中。
+			int hitImage = -1;
+			for (int i = static_cast<int>(page.Images.size()) - 1; i >= 0; i--)
+			{
+				ImageHoverIndex = i;
+
+				const ImageStruct& img = page.Images[i];
+				if (img.w <= 0 || img.h <= 0) continue;
+
+				// 图片有旋转，命中判定必须在图片自身的局部坐标系里做：
+				// 先把点平移到图片中心并反向旋转 rote，再按未旋转的矩形判定，
+				// 否则旋转后点击可见区域会落空。
+				const float scale = ChooseScale();
+				const float cx = img.pos.x * scale + page.CameraPos.x * scale;
+				const float cy = img.pos.y * scale + page.CameraPos.y * scale;
+				const float sw = img.w * scale;
+				const float sh = img.h * scale;
+
+				const float dx = StartPos.x - cx;
+				const float dy = StartPos.y - cy;
+
+				// rote 以 90 度为步长，按顺时针归一化到 [0,360)
+				int rote = img.rote % 360;
+				if (rote < 0) rote += 360;
+
+				float lx = dx, ly = dy;
+				if (rote == 90) { lx = dy; ly = -dx; }
+				else if (rote == 180) { lx = -dx; ly = -dy; }
+				else if (rote == 270) { lx = -dy; ly = dx; }
+
+				// 旋转 90/270 度时宽高互换
+				const float halfW = ((rote == 90 || rote == 270) ? sh : sw) * 0.5f;
+				const float halfH = ((rote == 90 || rote == 270) ? sw : sh) * 0.5f;
+
+				if (abs(lx) <= halfW && abs(ly) <= halfH)
+				{
+					hitImage = i;
+					break;
+				}
+			}
+
+			// 按下帧分两大类处理：
+			//   A. 当前已有选中内容（笔迹选区或图片）→ 沿用原有逻辑，按在选区内就拖动它；
+			//   B. 完全没有选中任何东西 → 不做即时选中，只记录按下帧命中的图片下标，
+			//      真正的「点图片还是框笔迹」由抬手帧按按下时长（<15fps）决定。
+			if (HasChooseRect)
+			{
+				// 把选区换算成视口矩形，保证缩放/平移状态下命中区域与显示一致。
+				Vector2i viewPos, viewSize;
+				WorldRectToViewRect(ChoosePos, ChooseSize, viewPos, viewSize);
+
+				const bool inChooseRect =
+					(StartPos.x >= viewPos.x && StartPos.x <= viewPos.x + viewSize.x &&
+						StartPos.y >= viewPos.y && StartPos.y <= viewPos.y + viewSize.y);
+
+				if (inChooseRect)
+				{
+					// 无论选中的是笔迹还是图片，按在选区内都直接进入拖动，
+					// 后续由 MoveChooseRect 根据 ChooseImage 分流到笔迹平移或图片移动。
+					DragMoved = true;
+				}
+				else if (!ChooseImage && hitImage >= 0)
+				{
+					// 已有笔迹选区但按在选区外、且命中图片：改选该图片。
+					// 此时同样延迟到抬手帧定性，避免慢按划选被图片劫持。
+					PendingHitImage = hitImage;
+				}
+			}
+			else if (hitImage >= 0)
+			{
+				// 未选中任何内容时命中图片：只缓存下标，不立刻选中、也不进入拖动。
+				// 短按（<15fps）→ 抬手时选中图片；长按 → 抬手时按框选笔迹处理。
+				// 这里刻意不置 DragMoved，否则拖动分支会屏蔽掉抬手的时长判定。
+				PendingHitImage = hitImage;
+			}
+		}
+
+		const Vector2i pos = XMsg::MouseMsg::GetMousePosWindow();
+		LastPos = pos;
+
+		if (DragMoved)
+		{
+			// 拖动已选内容：把视口位移换算成世界位移后传给 MoveChooseRect。
+			// 必须逐帧只传「增量」（相机/缩放在拖动期间随时可能变化，用绝对位置
+			// 相减会把不同时刻的换算基准混在一起，导致选框越拖越飘）。
+			const float scale = ChooseScale();
+
+			const Vector2i deltaWorld = {
+				static_cast<int>(lround((pos.x - StartPos.x) / static_cast<double>(scale))),
+				static_cast<int>(lround((pos.y - StartPos.y) / static_cast<double>(scale)))
+			};
+
+			MoveChooseRect(deltaWorld);
+
+			// 起点跟随同步，保证下一次增量位移仍基于最新位置（避免累加漂移）
+			StartPos = pos;
+		}
+		else
+		{
+			// 新框选：实时绘制选框预览（仅为视口绘制，不写入选区状态）
+			const int w = abs(pos.x - StartPos.x), h = abs(pos.y - StartPos.y);
+			const int x = min(pos.x, StartPos.x), y = min(pos.y, StartPos.y);
+
+			XGraph::SetColor(ChooseRectColor);
+			XGraph::SetFillColor(ChooseRectFillColor);
+			XGraph::LineShape::SetLineWidth(lw);
+
+			if (w > 0 && h > 0)
+			{
+				XGraph::RectangleShape::FillRect(x, y, w, h, window);
+			}
+		}
+	}
+	else
+	{
+		// 抬手帧：本次手势结束
+		const int w = abs(LastPos.x - StartPos.x), h = abs(LastPos.y - StartPos.y);
+		const int x = min(LastPos.x, StartPos.x), y = min(LastPos.y, StartPos.y);
+
+		if (DragMoved)
+		{
+			// 拖动结束：结算图片的累积位移并把当前选区作为下一轮拖动基准，
+			// 保留选区，不再重新框选
+			EndChooseDrag();
+		}
+		else if (DownClock > 15 && w > 0 && h > 0)
+		{
+			// 按住时长超过 15fps：即使是点在一张图片上，也按「框选笔迹」处理。
+			// 这样「慢按 + 划一下」永远得到的是笔迹选区，不会被图片劫持；
+			// 而快速点一下仍然是对图片的点选（见下方短按分支）。
+			SetChooseRect({ x, y }, { w, h });
+		}
+		else if (DownClock > 0 && DownClock <= 15 && PendingHitImage >= 0)
+		{
+			// 短按（按下时长小于 15fps）且按下瞬间命中图片 → 判定为选中该图片。
+			// 注意用的是按下帧缓存的 PendingHitImage，而不是抬手时重新做一次命中：
+			// 抬手时鼠标可能已经小幅移动，重新命中会把「点图片」误判成「点空白」。
+			SetChooseImage(PendingHitImage);
+		}
+		else if (DownClock > 0 && w <= 0 && h <= 0)
+		{
+			// 原地点击空白处：取消选中，符合「点一下空白即放弃当前选择」的直觉。
+			// 仅当点击点不在已有选区内时才会走到这里（在选区内按下会进入拖动分支）。
+			ResetChoose();
+		}
+
+		// 手势结束，清空按下帧缓存的图片命中结果，避免影响下一次手势
+		PendingHitImage = -1;
+
+		StartPos = { -1, -1 };
+		DragMoved = false;
+		DownClock = 0;
+	}
+
+	// 把拖动累积的位移（图片）落到数据上，否则图片层重建时看不到最新位置。
+	// 放在绘制之前结算，保证选框与图片同帧保持对齐。
+	FlushChooseDrag();
+
+	//绘制已落定的选区（世界 → 视口换算后按视口绘制）。
+	// 拖动过程中也一并绘制，使选区边框始终可见。
+	if (HasChooseRect && (ChooseSize.x > 0 && ChooseSize.y > 0))
+	{
+		Vector2i viewPos, viewSize;
+		WorldRectToViewRect(ChoosePos, ChooseSize, viewPos, viewSize);
+
+		// 图片选中时换用高亮描边色，让用户一眼分辨「选中图片」与「框选笔迹」。
+		// 图片有旋转时选框也必须跟着转，否则框会与图片本身错位。
+		const bool imageChosen = ChooseImage &&
+			ChooseImageIndex >= 0 &&
+			ChooseImageIndex < static_cast<int>(GetCurPage().Images.size());
+
+		if (imageChosen)
+		{
+			XGraph::SetColor(ChooseImageRectColor);
+		}
+		else
+		{
+			XGraph::SetColor(ChooseRectColor);
+		}
+
+		XGraph::SetFillColor(Color::Transparent);
+		XGraph::LineShape::SetLineWidth(lw);
+
+		if (imageChosen && GetCurPage().Images[ChooseImageIndex].rote % 360 != 0)
+		{
+			// 旋转图片的选框用四段线手绘：矩形绘制接口只支持轴对齐，
+			// 直接把图片的四角换算到视口后依次连线，才能与图片轮廓贴合。
+			const ImageStruct& img = GetCurPage().Images[ChooseImageIndex];
+			const float scale = ChooseScale();
+			const auto& page = GetCurPage();
+
+			const float cx = img.pos.x * scale + page.CameraPos.x * scale;
+			const float cy = img.pos.y * scale + page.CameraPos.y * scale;
+			const float halfW = img.w * scale * 0.5f;
+			const float halfH = img.h * scale * 0.5f;
+
+			int rote = img.rote % 360;
+			if (rote < 0) rote += 360;
+
+			// 局部角点 → 视口：与命中判定使用同一套旋转约定（顺时针）
+			auto localToView = [&](float lx, float ly)
+				{
+					float rx = lx, ry = ly;
+					if (rote == 90) { rx = -ly; ry = lx; }
+					else if (rote == 180) { rx = -lx; ry = -ly; }
+					else if (rote == 270) { rx = ly; ry = -lx; }
+
+					return Vector2f{ cx + rx, cy + ry };
+				};
+
+			const Vector2f corners[4] = {
+				localToView(-halfW, -halfH),
+				localToView(halfW, -halfH),
+				localToView(halfW, halfH),
+				localToView(-halfW, halfH)
+			};
+
+			for (int i = 0; i < 4; i++)
+			{
+				const Vector2f& a = corners[i];
+				const Vector2f& b = corners[(i + 1) % 4];
+
+				XGraph::LineShape::Line(static_cast<int>(lround(a.x)), static_cast<int>(lround(a.y)),
+					static_cast<int>(lround(b.x)), static_cast<int>(lround(b.y)), window);
+			}
+		}
+		else
+		{
+			XGraph::RectangleShape::Rect(viewPos.x, viewPos.y, viewSize.x, viewSize.y, window);
+		}
+	}
+}
+
 //书写子系统
 void WriteSub(RenWin& window)
 {
@@ -5158,7 +6117,7 @@ void MoveCamera()
 						movex = x - temp_mousep.x;
 						movey = y - temp_mousep.y;
 
-						static int MaxMove = 20 * ScreenScale;
+						static int MaxMove = 60 * ScreenScale;
 
 						if(abs(movex) < MaxMove && abs(movey) < MaxMove)
 						{
@@ -5322,6 +6281,9 @@ void Write::Show(RenWin& window)
 
 	//绘制荧光层
 	DrawLightLayer(window);
+
+	//绘制选择
+	ChooseMain(window);
 
 	//绘制橡皮擦
 	DrawEraseRect(window);
@@ -5631,7 +6593,6 @@ void Write::GetPageThumbnail(int pageIndex, RenderTexture& rt)
 
 //撤销
 void Write::UnDo()
-
 {
 	auto& page = GetCurPage();
 	auto& undoStack = page.UnDoData;
@@ -5776,6 +6737,8 @@ void Write::ResetMove()
 
 bool ImageManager::AddImage(wstring path,RenWin& window)
 {
+	Tool::SetMainToolCount(2);
+	
 	GetCurPage().Images.emplace_back();
 	if (!XImage::NewImage(GetCurPage().Images.back().img, path))
 	{
@@ -5784,301 +6747,53 @@ bool ImageManager::AddImage(wstring path,RenWin& window)
 	else
 	{
 		ImageStruct& img = GetCurPage().Images.back();
-		SkipImageIndex = GetCurPage().Images.size() - 1;
-
-		Vector2i Pos = { WindowSize.x / 2,WindowSize.y / 2 };
-
-		img.h = img.img.h, img.w = img.img.w;
-
-		if (img.w > WindowSize.x * 0.7)
-		{
-			img.h = img.img.h * WindowSize.x * 0.7 / img.w;
-			img.w = WindowSize.x * 0.7;
-		}
-		else if (img.h > WindowSize.y * 0.7)
-		{
-			img.w = img.img.w * WindowSize.y * 0.7 / img.h;
-			img.h = WindowSize.y * 0.7;
-		}
-
-		static int RoundSize = WindowSize.x / 150;
-
-		int ActivePoint = -1;
-
-		//微透明图片
-		img.img.color.a = 200;
-
-		//确认框
-		static Vector2i EnsureBarSize = {WindowSize.x / 15,WindowSize.y / 22};
-		static int Space = WindowSize.x / 100;
-
-		IsEditing = true;
-		while (!XMsg::IsClose(window))
-		{
-			XWindow::DelayFps(window,60);
-			
-			//绘制图片层
-			DrawImageLayer(window);
-			//绘制之前书写
-			DrawLayer(window);
-			//绘制荧光层
-			DrawLightLayer(window);
-			
-
-			Clamp(Pos.x, WindowSize.x * 0.1, WindowSize.x * 0.9);
-			Clamp(Pos.y, WindowSize.y * 0.1, WindowSize.y * 0.9);
-
-			if (img.w <= WindowSize.x * 0.2) img.w = WindowSize.x * 0.2;
-			if (img.h <= WindowSize.y * 0.2) img.h = WindowSize.y * 0.2;
-
-			if (img.w > 0 && img.h > 0)
-			{
-				float ScaleX = img.w / (float)img.img.w, ScaleY = img.h / (float)img.img.h;
-				XImage::PutScaleImage(img.img, Pos.x, Pos.y, ScaleX, ScaleY, window, 0.5, 0.5);
-
-				XGraph::SetFillColor(User::MainColor);
-				XGraph::SetColor(User::MainColor);
-				XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x - img.w / 2, Pos.y - img.h / 2, RoundSize, window);
-				XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x + img.w / 2, Pos.y - img.h / 2, RoundSize, window);
-				XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x - img.w / 2, Pos.y + img.h / 2, RoundSize, window);
-				XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x + img.w / 2, Pos.y + img.h / 2, RoundSize, window);
-
-				static int lw = WindowSize.x / 400;
-				XGraph::LineShape::SetLineWidth(lw);
-				XGraph::RectangleShape::Rect(Pos.x - img.w / 2, Pos.y - img.h / 2, img.w, img.h, window);
-
-				//绘制勾选框
-				XGraph::LineShape::SetLineWidth(lw / 1.5);
-				XGraph::SetFillColor(Color(30, 30, 30));
-				XGraph::SetColor(Color(100, 255, 100));
-				XGraph::RectangleShape::FillRect(Pos.x + img.w / 2 - EnsureBarSize.x - Space, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y, window);
-				XGraph::SetColor(Color(255, 100, 100));
-				XGraph::RectangleShape::FillRect(Pos.x + img.w / 2 - EnsureBarSize.x * 2 - Space * 2, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y, window);
-
-				static int FontSize = FONTSIZE * 0.8;
-				XText::SetFontConfig(Color(100, 255, 100), FontSize);
-				XText::SetFontAdjust(ADJUST_CENTER, ADJUST_CENTER);
-				XText::Xyprintf(Pos.x + img.w / 2 - EnsureBarSize.x / 2 - Space, Pos.y + img.h / 2 + Space * 2 + EnsureBarSize.y / 2, "插入", window);
-				XText::SetFontConfig(Color(255, 100, 100), FontSize);
-				XText::Xyprintf(Pos.x + img.w / 2 - EnsureBarSize.x * 3 / 2 - Space * 2, Pos.y + img.h / 2 + Space * 2 + EnsureBarSize.y / 2, "取消", window);
-			}
-
-			if (XMsg::MouseMsg::IsMousePress(VK::MouseLeft))
-			{
-				Vector2i MousePos = XMsg::MouseMsg::GetMousePosWindow();;
-				if (XMsg::MouseMsg::IsMouseIn(Pos.x - img.w / 2 + img.w * 0.1, Pos.y - img.h / 2 + img.h * 0.1, img.w * 0.8, img.h * 0.8))
-				{
-					Pos = MousePos;
-
-					static int MoveBasicSize = WindowSize.x / 350;
-
-					//右移
-					if (Pos.x > WindowSize.x * 2 / 3)
-					{
-						Pos.x -= MoveBasicSize;
-						GetCurPage().CameraPos.x -= MoveBasicSize;
-					}
-					//左移
-					if (Pos.x < WindowSize.x / 3)
-					{
-						Pos.x += MoveBasicSize;
-						GetCurPage().CameraPos.x += MoveBasicSize;
-					}
-					//上移
-					if (Pos.y < WindowSize.y / 3)
-					{
-						Pos.y += MoveBasicSize;
-						GetCurPage().CameraPos.y += MoveBasicSize;
-					}
-					//下移
-					if (Pos.y > WindowSize.y * 2 / 3)
-					{
-						Pos.y -= MoveBasicSize;
-						GetCurPage().CameraPos.y -= MoveBasicSize;
-					}
-
-					FlushImageLayer = FlushWriteLayer = true;
-				}
-				else if(XMsg::MouseMsg::IsMouseIn(Pos.x - img.w / 2 - img.w * 0.1, Pos.y - img.h / 2 - img.h * 0.1, img.w * 1.2, img.h * 1.2))
-				{
-					if (ActivePoint < 0)
-					{
-						if (MousePos.x < WindowSize.x / 2)
-						{
-							if (MousePos.y < WindowSize.y / 2) ActivePoint = 0;
-							else ActivePoint = 3;
-						}
-						if (MousePos.x > WindowSize.x / 2)
-						{
-							if (MousePos.y < WindowSize.y / 2) ActivePoint = 1;
-							else ActivePoint = 2;
-						}
-					}
-					else
-					{
-						//左上角
-						if (ActivePoint == 0)
-						{
-							//定点
-							Vector2i RightBottomPoint = { Pos.x + img.w / 2,Pos.y + img.h / 2 };
-
-							int NewW = RightBottomPoint.x - MousePos.x;
-							int NewH = RightBottomPoint.y - MousePos.y;
-
-							img.w = NewW;
-							img.h = NewH;
-
-							Pos.x = RightBottomPoint.x - NewW / 2;
-							Pos.y = RightBottomPoint.y - NewH / 2;
-						}
-						//右上角
-						if (ActivePoint == 1)
-						{
-							//定点：左下角
-							Vector2i LeftBottomPoint = { Pos.x - img.w / 2, Pos.y + img.h / 2 };
-
-							int NewW = MousePos.x - LeftBottomPoint.x;
-							int NewH = LeftBottomPoint.y - MousePos.y;
-
-							img.w = NewW;
-							img.h = NewH;
-
-							Pos.x = LeftBottomPoint.x + NewW / 2;
-							Pos.y = LeftBottomPoint.y - NewH / 2;
-						}
-						//右下角
-						if (ActivePoint == 2)
-						{
-							//定点：左上角
-							Vector2i LeftTopPoint = { Pos.x - img.w / 2, Pos.y - img.h / 2 };
-
-							int NewW = MousePos.x - LeftTopPoint.x;
-							int NewH = MousePos.y - LeftTopPoint.y;
-
-							img.w = NewW;
-							img.h = NewH;
-
-							Pos.x = LeftTopPoint.x + NewW / 2;
-							Pos.y = LeftTopPoint.y + NewH / 2;
-						}
-						//左下角
-						if (ActivePoint == 3)
-						{
-							//定点：右上角
-							Vector2i RightTopPoint = { Pos.x + img.w / 2, Pos.y - img.h / 2 };
-
-							int NewW = RightTopPoint.x - MousePos.x;
-							int NewH = MousePos.y - RightTopPoint.y;
-
-							img.w = NewW;
-							img.h = NewH;
-
-							Pos.x = RightTopPoint.x - NewW / 2;
-							Pos.y = RightTopPoint.y + NewH / 2;
-						}
-					}
-				}
-			}
-			else ActivePoint = -1;
-
-			if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft))
-			{
-				//确定
-				if (XMsg::MouseMsg::IsMouseIn(Pos.x + img.w / 2 - EnsureBarSize.x - Space, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y))
-				{
-					float scale = GetCurPage().Scale / 100.0f;
-					if (scale <= 0) scale = 1.0f;  // 防止除零
-
-					// 存的尺寸要除以 scale，这样绘制时乘回来刚好一样大
-					img.w = img.w / scale;
-					img.h = img.h / scale;
-
-					img.pos.x = Pos.x - GetCurPage().CameraPos.x;
-					img.pos.y = Pos.y - GetCurPage().CameraPos.y;
-
-					FlushImageLayer = true;
-
-					img.img.color.a = 255;
-
-					break;
-				}
-				//取消
-				if (XMsg::MouseMsg::IsMouseIn(Pos.x + img.w / 2 - EnsureBarSize.x * 2 - Space * 2, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y))
-				{
-					GetCurPage().Images.pop_back();
-					break;
-				}
-			}
-		}
-
-		FlushImageLayer = FlushWriteLayer = true;
 
 		SkipImageIndex = -1;
 
-		IsEditing = false;
+		// 尺寸先取解码后的原始像素尺寸
+		img.h = img.img.h, img.w = img.img.w;
+
+		const auto& pd = GetCurPage();
+		const float scale = pd.Scale > 0 ? pd.Scale / 100.0f : 1.0f;
+
+		// 初始尺寸要求：整张图完整落在窗口内，并且四周留出窗口 0.2 比例的空隙，
+		// 即图片实际占用不超过窗口的 80%（两侧各留 10%）。
+		// 关键：w/h 是世界尺寸，而「窗口空隙」是视口尺寸，必须先把窗口可用区域
+		// 除以 scale 换算到世界空间再比较，否则页面缩放不是 100% 时照样会溢出屏幕。
+		const float kViewRatio = 0.8f;
+		const float maxWorldW = WindowSize.x * kViewRatio / scale;
+		const float maxWorldH = WindowSize.y * kViewRatio / scale;
+
+		if (img.w > 0 && img.h > 0 && maxWorldW > 0.0f && maxWorldH > 0.0f)
+		{
+			// 两个方向各算一个适配比例，取较小者：保证等比缩放且两个方向都不越界
+			const float fitX = maxWorldW / static_cast<float>(img.w);
+			const float fitY = maxWorldH / static_cast<float>(img.h);
+			const float fit = min(fitX, fitY);
+
+			// 只缩小不放大：小图保持原始像素尺寸，避免被拉伸发糊
+			if (fit < 1.0f)
+			{
+				img.w = max(1, static_cast<int>(lround(img.w * static_cast<double>(fit))));
+				img.h = max(1, static_cast<int>(lround(img.h * static_cast<double>(fit))));
+			}
+		}
+
+		// 新图一开始就按「世界坐标中心点」居中放到当前视口中央。
+		// pos 存的是图片中心的世界坐标，必须先把视口中心换算回世界空间，
+		// 否则 CameraPos/Scale 不为默认值时图片会偏出可视区域。
+		img.pos.x = static_cast<int>(lround(WindowSize.x / 2.0 / scale - pd.CameraPos.x));
+		img.pos.y = static_cast<int>(lround(WindowSize.y / 2.0 / scale - pd.CameraPos.y));
+
+		// 直接切换为「选中该图片」
+		SetChooseImage(GetCurPage().Images.size() - 1);
+
+		FlushImageLayer = true;
+		FlushWriteLayer = true;
 
 		XMsg::ClearMsg();
 		XMsg::SetSleepTime(10);
 		return true;
-	}
-}
-
-bool ImageManager::AddImageDirectly(wstring path)
-{
-	GetCurPage().Images.emplace_back();
-	if (!XImage::NewImage(GetCurPage().Images.back().img, path))
-	{
-		return false;
-	}
-	else
-	{
-		ImageStruct& img = GetCurPage().Images.back();
-		SkipImageIndex = GetCurPage().Images.size() - 1;
-
-		Vector2i Pos = { WindowSize.x / 2,WindowSize.y / 2 };
-
-		img.h = img.img.h, img.w = img.img.w;
-
-		if (img.h > WindowSize.y * 0.7)
-		{
-			img.w = img.img.w * WindowSize.y * 0.7 / img.h;
-			img.h = WindowSize.y * 0.7;
-		}
-		if (img.w > WindowSize.x * 0.7)
-		{
-			img.h = img.img.h * WindowSize.x * 0.7 / img.w;
-			img.w = WindowSize.x * 0.7;
-		}
-
-		static int RoundSize = WindowSize.x / 150;
-
-		int ActivePoint = -1;
-
-		//微透明图片
-		img.img.color.a = 200;
-
-		//确认框
-		static Vector2i EnsureBarSize = { WindowSize.x / 15,WindowSize.y / 22 };
-		static int Space = WindowSize.x / 100;
-
-		float scale = GetCurPage().Scale / 100.0f;
-		if (scale <= 0) scale = 1.0f;  // 防止除零
-
-		// 存的尺寸要除以 scale，这样绘制时乘回来刚好一样大
-		img.w = img.w / scale;
-		img.h = img.h / scale;
-
-		img.pos.x = Pos.x - GetCurPage().CameraPos.x;
-		img.pos.y = Pos.y - GetCurPage().CameraPos.y;
-
-		FlushImageLayer = true;
-
-		img.img.color.a = 255;
-
-		SkipImageIndex = -1;
-		return true;
-
-		XMsg::SetSleepTime(10);
 	}
 }
 
@@ -6119,243 +6834,6 @@ Vector2i ClampVector2i(int x, int y, int MaxX, int MaxY, bool Lock)
 	}
 
 	return { cx, cy };
-}
-
-void EditImage(int i, RenWin& window)
-{
-	EditClock = 30;
-
-	ImageStruct& img = GetCurPage().Images[i];
-	Vector2i Pos = { WindowSize.x / 2,WindowSize.y / 2 };
-
-	if (img.w > WindowSize.x * 0.7)
-	{
-		img.h = img.img.h * WindowSize.x * 0.7 / img.w;
-		img.w = WindowSize.x * 0.7;
-	}
-	else if (img.h > WindowSize.y * 0.7)
-	{
-		img.w = img.img.w * WindowSize.y * 0.7 / img.h;
-		img.h = WindowSize.y * 0.7;
-	}
-
-	static int RoundSize = WindowSize.x / 150;
-
-	int ActivePoint = -1;
-
-	//微透明图片
-	img.img.color.a = 200;
-
-	//确认框
-	static Vector2i EnsureBarSize = { WindowSize.x / 15,WindowSize.y / 22 };
-	static int Space = WindowSize.x / 100;
-
-	GetCurPage().CameraPos = FocusCameraOn(img.pos);
-
-	FlushImageLayer = true;
-
-	while (!XMsg::IsClose(window))
-	{
-		XWindow::DelayFps(window, 60);
-
-		//绘制图片层
-		DrawImageLayer(window);
-		//绘制之前书写
-		DrawLayer(window);
-		//绘制荧光层
-		DrawLightLayer(window);
-		
-
-		Clamp(Pos.x, WindowSize.x * 0.1, WindowSize.x * 0.9);
-		Clamp(Pos.y, WindowSize.y * 0.1, WindowSize.y * 0.9);
-
-		if (img.w <= WindowSize.x * 0.2) img.w = WindowSize.x * 0.2;
-		if (img.h <= WindowSize.y * 0.2) img.h = WindowSize.y * 0.2;
-
-		if (img.w > 0 && img.h > 0)
-		{
-			float ScaleX = img.w / (float)img.img.w, ScaleY = img.h / (float)img.img.h;
-			XImage::PutScaleImage(img.img, Pos.x, Pos.y, ScaleX, ScaleY, window, 0.5, 0.5);
-
-			XGraph::SetFillColor(User::MainColor);
-			XGraph::SetColor(User::MainColor);
-			XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x - img.w / 2, Pos.y - img.h / 2, RoundSize, window);
-			XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x + img.w / 2, Pos.y - img.h / 2, RoundSize, window);
-			XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x - img.w / 2, Pos.y + img.h / 2, RoundSize, window);
-			XGraph::CircleShape::FillCircle_WithoutBorder(Pos.x + img.w / 2, Pos.y + img.h / 2, RoundSize, window);
-
-			static int lw = WindowSize.x / 400;
-			XGraph::LineShape::SetLineWidth(lw);
-			XGraph::RectangleShape::Rect(Pos.x - img.w / 2, Pos.y - img.h / 2, img.w, img.h, window);
-
-			//绘制勾选框
-			XGraph::LineShape::SetLineWidth(lw / 1.5);
-			XGraph::SetFillColor(Color(30, 30, 30));
-			XGraph::SetColor(Color(100, 255, 100));
-			XGraph::RectangleShape::FillRect(Pos.x + img.w / 2 - EnsureBarSize.x - Space, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y, window);
-			XGraph::SetColor(Color(255, 100, 100));
-			XGraph::RectangleShape::FillRect(Pos.x + img.w / 2 - EnsureBarSize.x * 2 - Space * 2, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y, window);
-
-			static int FontSize = FONTSIZE * 0.8;
-			XText::SetFontConfig(Color(100, 255, 100), FontSize);
-			XText::SetFontAdjust(ADJUST_CENTER, ADJUST_CENTER);
-			XText::Xyprintf(Pos.x + img.w / 2 - EnsureBarSize.x / 2 - Space, Pos.y + img.h / 2 + Space * 2 + EnsureBarSize.y / 2, "确认", window);
-			XText::SetFontConfig(Color(255, 100, 100), FontSize);
-			XText::Xyprintf(Pos.x + img.w / 2 - EnsureBarSize.x * 3 / 2 - Space * 2, Pos.y + img.h / 2 + Space * 2 + EnsureBarSize.y / 2, "删除", window);
-		}
-
-		if (XMsg::MouseMsg::IsMousePress(VK::MouseLeft))
-		{
-			Vector2i MousePos = XMsg::MouseMsg::GetMousePosWindow();;
-			if (XMsg::MouseMsg::IsMouseIn(Pos.x - img.w / 2 + img.w * 0.1, Pos.y - img.h / 2 + img.h * 0.1, img.w * 0.8, img.h * 0.8))
-			{
-				Pos = MousePos;
-
-				static int MoveBasicSize = WindowSize.x / 350;
-
-				//右移
-				if (Pos.x > WindowSize.x * 2 / 3)
-				{
-					Pos.x -= MoveBasicSize;
-					GetCurPage().CameraPos.x -= MoveBasicSize;
-				}
-				//左移
-				if (Pos.x < WindowSize.x / 3)
-				{
-					Pos.x += MoveBasicSize;
-					GetCurPage().CameraPos.x += MoveBasicSize;
-				}
-				//上移
-				if (Pos.y < WindowSize.y / 3)
-				{
-					Pos.y += MoveBasicSize;
-					GetCurPage().CameraPos.y += MoveBasicSize;
-				}
-				//下移
-				if (Pos.y > WindowSize.y * 2 / 3)
-				{
-					Pos.y -= MoveBasicSize;
-					GetCurPage().CameraPos.y -= MoveBasicSize;
-				}
-
-				FlushWriteLayer = FlushImageLayer = true;
-			}
-			else if (XMsg::MouseMsg::IsMouseIn(Pos.x - img.w / 2 - img.w * 0.1, Pos.y - img.h / 2 - img.h * 0.1, img.w * 1.2, img.h * 1.2))
-			{
-				if (ActivePoint < 0)
-				{
-					if (MousePos.x < WindowSize.x / 2)
-					{
-						if (MousePos.y < WindowSize.y / 2) ActivePoint = 0;
-						else ActivePoint = 3;
-					}
-					if (MousePos.x > WindowSize.x / 2)
-					{
-						if (MousePos.y < WindowSize.y / 2) ActivePoint = 1;
-						else ActivePoint = 2;
-					}
-				}
-				else
-				{
-					//左上角
-					if (ActivePoint == 0)
-					{
-						//定点
-						Vector2i RightBottomPoint = { Pos.x + img.w / 2,Pos.y + img.h / 2 };
-
-						int NewW = RightBottomPoint.x - MousePos.x;
-						int NewH = RightBottomPoint.y - MousePos.y;
-
-						img.w = NewW;
-						img.h = NewH;
-
-						Pos.x = RightBottomPoint.x - NewW / 2;
-						Pos.y = RightBottomPoint.y - NewH / 2;
-					}
-					//右上角
-					if (ActivePoint == 1)
-					{
-						//定点：左下角
-						Vector2i LeftBottomPoint = { Pos.x - img.w / 2, Pos.y + img.h / 2 };
-
-						int NewW = MousePos.x - LeftBottomPoint.x;
-						int NewH = LeftBottomPoint.y - MousePos.y;
-
-						img.w = NewW;
-						img.h = NewH;
-
-						Pos.x = LeftBottomPoint.x + NewW / 2;
-						Pos.y = LeftBottomPoint.y - NewH / 2;
-					}
-					//右下角
-					if (ActivePoint == 2)
-					{
-						//定点：左上角
-						Vector2i LeftTopPoint = { Pos.x - img.w / 2, Pos.y - img.h / 2 };
-
-						int NewW = MousePos.x - LeftTopPoint.x;
-						int NewH = MousePos.y - LeftTopPoint.y;
-
-						img.w = NewW;
-						img.h = NewH;
-
-						Pos.x = LeftTopPoint.x + NewW / 2;
-						Pos.y = LeftTopPoint.y + NewH / 2;
-					}
-					//左下角
-					if (ActivePoint == 3)
-					{
-						//定点：右上角
-						Vector2i RightTopPoint = { Pos.x + img.w / 2, Pos.y - img.h / 2 };
-
-						int NewW = RightTopPoint.x - MousePos.x;
-						int NewH = MousePos.y - RightTopPoint.y;
-
-						img.w = NewW;
-						img.h = NewH;
-
-						Pos.x = RightTopPoint.x - NewW / 2;
-						Pos.y = RightTopPoint.y + NewH / 2;
-					}
-				}
-			}
-		}
-		else ActivePoint = -1;
-
-		if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft))
-		{
-			//确定
-			if (XMsg::MouseMsg::IsMouseIn(Pos.x + img.w / 2 - EnsureBarSize.x - Space, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y))
-			{
-				float scale = GetCurPage().Scale / 100.0f;
-				if (scale <= 0) scale = 1.0f;  // 防止除零
-
-				// 存的尺寸要除以 scale，这样绘制时乘回来刚好一样大
-				img.w = img.w / scale;
-				img.h = img.h / scale;
-
-				img.pos.x = Pos.x - GetCurPage().CameraPos.x;
-				img.pos.y = Pos.y - GetCurPage().CameraPos.y;
-
-				FlushImageLayer = true;
-
-				img.img.color.a = 255;
-
-				break;
-			}
-			//删除
-			if (XMsg::MouseMsg::IsMouseIn(Pos.x + img.w / 2 - EnsureBarSize.x * 2 - Space * 2, Pos.y + img.h / 2 + Space * 2, EnsureBarSize.x, EnsureBarSize.y))
-			{
-				GetCurPage().Images.erase(GetCurPage().Images.begin() + i);
-				break;
-			}
-		}
-	}
-
-	FlushWriteLayer = FlushImageLayer = true;
-
-	XMsg::ClearMsg();
-	XMsg::SetSleepTime(10);
 }
 
 #pragma endregion

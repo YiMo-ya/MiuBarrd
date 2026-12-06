@@ -1,15 +1,12 @@
 #pragma once
 #include "Xs/Xs.h"
+#include "Shared.h"
+#include "User.h"
 
-class Suggestion
+namespace AI_Suggestion
 {
-public:
-	void Draw();
+	NOXS; NOSTD;
+	void Draw(RenWin& window);
 
-	void Init(Vector2i Pos);
-};
-
-namespace AI_SUggestion
-{
-
+	void Put(Vector2i Pos,wstring Text);
 }

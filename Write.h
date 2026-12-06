@@ -67,7 +67,6 @@ class ImageManager
 {
 public:
 	static bool AddImage(std::wstring path,RenWin& window);
-	static bool AddImageDirectly(std::wstring path);
 };
 
 class WriteFile

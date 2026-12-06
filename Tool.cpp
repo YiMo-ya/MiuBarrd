@@ -2422,256 +2422,6 @@ void Tool::HideMoreBar()
 
 #pragma endregion
 
-//几何图库
-#pragma region MyRegion
-
-//提取文件名
-wstring GetFileNameWithoutExtension(const std::wstring& path) {
-	// 先找最后一个路径分隔符
-	size_t lastSlash = path.find_last_of(L"/\\");
-	size_t start = (lastSlash == std::wstring::npos) ? 0 : lastSlash + 1;
-
-	// 从文件名部分找最后一个点号
-	size_t lastDot = path.find_last_of(L'.');
-
-	// 如果没有点号，或者点号在路径分隔符之前（说明没有后缀），返回整个文件名
-	if (lastDot == std::wstring::npos || lastDot < start) {
-		return path.substr(start);
-	}
-
-	// 返回文件名部分（不含后缀）
-	return path.substr(start, lastDot - start);
-}
-
-bool NeedEnterGeometricLibrary = false;
-void EnterGeometricLibrary(RenWin& window)
-{
-	NeedEnterGeometricLibrary = false;
-
-	wstring LibPath = filesystem::current_path().wstring() + L"\\GeometricLibrary";
-
-	IMAGE temp;
-	XImage::NewImage(window, temp);
-
-	static int BarW = BasicSize * 10, BarH = BasicSize * 6;
-
-	EV BarY;
-	BarY.SetAnimationStartValue(WindowSize.y);
-	BarY.SetAnimation(WindowSize.y - BarH - BasicSize - UISpace * 2, TotalFrame);
-	EV BackAlpha;
-	BackAlpha.SetAnimationStartValue(255);
-	BackAlpha.SetAnimation(50, TotalFrame);
-
-	static int BarX = WindowSize.x / 2 - BarW / 2;
-
-	struct Lib
-	{
-		wstring name;
-		wstring path;
-		IMAGE img;
-		EV Scale;
-	};
-	vector<Lib> libs;
-	int index = 0;
-	static wstring SubPathName[3] = { L"Basic",L"2D",L"3D" };
-	wstring LibPathSub = LibPath + L"\\" + SubPathName[index];
-
-	vector<Path> FilePath = XFile::ListFiles(LibPathSub);
-	for (int i = 0; i < FilePath.size(); i++)
-	{
-		libs.emplace_back();
-
-		libs.back().name = GetFileNameWithoutExtension(FilePath[i].wstring());
-		libs.back().path = FilePath[i].wstring();
-		XImage::NewImage(libs.back().img, FilePath[i].wstring());
-		libs.back().Scale.SetAnimationStartValue(0);
-		libs.back().Scale.SetAnimation(100, TotalFrame);
-	}
-
-	bool NeedExit = false;
-
-	//菜单底线长度
-	EV MenuBottomLineLengh;
-	MenuBottomLineLengh.SetAnimation(BarW * 0.05, TotalFrame);
-
-	while (!XMsg::IsClose(window) && !NeedExit)
-	{
-		XWindow::DelayFps(window,60);
-
-		//更新动画
-		BarY.UpdateAnimation(XEase::EaseBasic::easeOut, 6);
-		BackAlpha.UpdateAnimation(XEase::EaseBasic::linear);
-
-		//绘制背景
-		temp.color.a = BackAlpha.value;
-		XImage::PutImage(temp, 0, 0, window);
-
-		//绘制底色
-		XGraph::SetFillColor(Color(50, 50, 50, 100));
-		XGraph::RectangleShape::FillRoundRect_WithoutBorder(BarX, BarY.value, BarW, BarH, RoundSize, window);
-
-		//绘制侧边栏
-		XGraph::SetFillColor(Color(10, 10, 10, 150));
-		XGraph::RectangleShape::FillRoundRect_WithoutBorder(BarX, BarY.value, BarW * 0.15, BarH, RoundSize, window);
-
-		//绘制玻璃边框
-		DrawGlassBar(BarX, BarY.value, BarW, BarH, RoundSize, window);
-
-		XText::SetFontConfig(Color::White, FONTSIZE);
-		XText::SetFontAdjust(ADJUST_CENTER , ADJUST_TOP);
-		XText::Xyprintf(BarX + BarW * 0.075, BarY.value + BarH * 0.05, "几何图库", window);
-
-		//菜单底线动画更新
-		if (!BarY.IsAnimation()) MenuBottomLineLengh.UpdateAnimation(XEase::EaseBasic::easeOut, 5);
-
-		//绘制菜单
-		static wstring menu[3] = { L"基础",L"平面",L"立体" };
-		for (int i = 0; i < 3; i++)
-		{
-			XText::Xyprintf(BarX + BarW * 0.075, BarY.value + BarH * 0.15 + BarH * i * 0.1, menu[i], window);
-
-			if(i == index)
-			{
-				static int lw = WindowSize.x / 200;
-				XGraph::LineShape::SetLineWidth(lw);
-				XGraph::LineShape::Line(
-					BarX + BarW * 0.075 - MenuBottomLineLengh.value, BarY.value + BarH * 0.21 + BarH * i * 0.1,
-					BarX + BarW * 0.075 + MenuBottomLineLengh.value, BarY.value + BarH * 0.21 + BarH * i * 0.1, window);
-			}
-
-			//更新选项
-			if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft))
-			{
-				if (XMsg::MouseMsg::IsMouseIn(BarX, BarY.value + BarH * 0.12 + BarH * i * 0.1, BarX * 0.3, BarH * 0.1))
-				{
-					index = i;
-					libs.clear();
-
-					wstring LibPathSub = LibPath + L"\\" + SubPathName[index];
-
-					vector<Path> FilePath = XFile::ListFiles(LibPathSub);
-					for (int i = 0; i < FilePath.size(); i++)
-					{
-						libs.emplace_back();
-
-						libs.back().name = GetFileNameWithoutExtension(FilePath[i].wstring());
-						libs.back().path = FilePath[i].wstring();
-						XImage::NewImage(libs.back().img, FilePath[i].wstring());
-						libs.back().Scale.SetAnimationStartValue(0);
-						libs.back().Scale.SetAnimation(100, TotalFrame);
-					}
-
-					MenuBottomLineLengh.SetAnimationStartValue(0);
-					MenuBottomLineLengh.SetAnimation(BarW * 0.05, TotalFrame);
-				}
-			}
-		}
-
-
-		int xPatch = BarW * 0.2; int yPatch = 0;
-		static float ImgBasicScale = IconSize / 1024.0;
-		//绘制库
-		for (int i = 0; i < libs.size(); i++)
-		{
-			Lib& b = libs[i];
-			float Scale = b.Scale.value / 100.0;
-
-			if(!BarY.IsAnimation())
-			{
-				if (i == 0) b.Scale.UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
-				else if (libs[i - 1].Scale.frame > TotalFrame / 10) b.Scale.UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
-			}
-
-			//绘制图片
-			float ImgScale = ImgBasicScale * Scale;
-			XImage::PutScaleImage(b.img,BarX + xPatch + IconSize / 2, BarY.value + BarH * 0.1 + yPatch + IconSize / 2, ImgScale, ImgScale, window,0.5,0.5);
-			
-			//绘制文字
-			static int FontSize = FONTSIZE * 0.9;
-			int alpha = 255 * Scale;
-			if (alpha > 255) alpha = 255;
-			XText::SetFontConfig(Color(255, 255, 255, alpha), FontSize);
-			XText::SetFontAdjust(ADJUST_CENTER, ADJUST_TOP);
-			XText::Xyprintf(BarX + xPatch + IconSize / 2, BarY.value + BarH * 0.1 + yPatch + IconSize * 1.4, b.name, window);
-
-			//导入检测
-			if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft))
-			{
-				if (XMsg::MouseMsg::IsMouseIn(BarX + xPatch, BarY.value + BarH * 0.1 + yPatch, IconSize, IconSize))
-				{
-					if (!ImageManager::AddImageDirectly(b.path))
-					{
-						RightMessage::ShowMessage(L"无法导入图库", L"插件 - 几何图库", RightMessageType_ERROR, true);
-					}
-					else
-					{
-						NeedExit = true;
-					}
-				}
-			}
-
-			xPatch += (IconSize * 2 + UISpace);
-			if(i > 4)
-			{
-				if ((i - 4) % 5 == 0 && i != 0)
-				{
-					xPatch = BarW * 0.2; yPatch += (IconSize * 2 + UISpace * 2);
-				}
-			}
-			else
-			{
-				if (i == 4)
-				{
-					xPatch = BarW * 0.2; yPatch += (IconSize * 2 + UISpace * 2);
-				}
-			}
-
-			
-		}
-
-		//回收
-		if (XMsg::MouseMsg::IsMouseDown(VK::MouseLeft))
-		{
-			if (!XMsg::MouseMsg::IsMouseIn(BarX, BarY.value, BarW, BarH))
-			{
-				break;
-			}
-		}
-
-	}
-
-	BarY.SetAnimation(WindowSize.y, TotalFrame);
-	BackAlpha.SetAnimation(255, TotalFrame);
-
-	while (!XMsg::IsClose(window))
-	{
-		XWindow::DelayFps(window,60);
-
-		//更新动画
-		BarY.UpdateAnimation(XEase::EaseBasic::easeOut, 6);
-		BackAlpha.UpdateAnimation(XEase::EaseBasic::linear);
-
-		//绘制背景
-		temp.color.a = BackAlpha.value;
-		XImage::PutImage(temp, 0, 0, window);
-
-		//绘制底色
-		if(BarY.value < WindowSize.y - BasicSize)
-		{
-			XGraph::SetFillColor(Color(50, 50, 50, 100));
-			XGraph::RectangleShape::FillRoundRect_WithoutBorder(BarX, BarY.value, BarW, BarH, RoundSize, window);
-			DrawGlassBar(BarX, BarY.value, BarW, BarH, RoundSize, window);
-		}
-
-		if (!BackAlpha.IsAnimation()) break;
-	}
-
-	XMsg::ClearMsg();
-	XMsg::SetSleepTime(10);
-}
-
-#pragma endregion
-
 //终端
 #pragma region MyRegion
 
@@ -2711,10 +2461,6 @@ class ExtBar
 		WriteTable::Add();
 		BottomMessage::AddMessage(106, L"添加表格", BottomMessageType_SUCCESS, 180);
 	}
-	void StartGeometricLibrary()
-	{
-		NeedEnterGeometricLibrary = true;
-	}
 	void StartTerminal()
 	{
 		NeedEnterTerminal = true;
@@ -2728,7 +2474,6 @@ class ExtBar
 	void Run(wstring path,wstring name = L"未知")
 	{
 		if (path == L"_Excel") StartExcel();
-		else if (path == L"_GeometricLibrary") StartGeometricLibrary();
 		else if (path == L"_Terminal") StartTerminal();
 		else if (path == L"_MindMap") StartMindMap();
 		else
@@ -2758,16 +2503,16 @@ public:
 		exts.clear();
 
 		//预加载插件
-		const int MySelf = 4;
+		const int MySelf = 3;
 
 		static wstring PerExtName[MySelf] = {
-				L"表格",L"思维导图",L"几何图库",L"终端"
+				L"表格",L"思维导图",L"终端"
 		};
 		static wstring PerExtImageName[MySelf] = {
-			L"Excel.dll",L"MindMap.dll",L"GeometricLibrary.dll",L"Terminal.dll"
+			L"Excel.dll",L"MindMap.dll",L"Terminal.dll"
 		};
 		static wstring PerExtPath[MySelf] = {
-			L"_Excel",L"_MindMap",L"_GeometricLibrary",L"_Terminal"
+			L"_Excel",L"_MindMap",L"_Terminal"
 		};
 
 		for (int i = 0; i < MySelf; i++)
@@ -5532,7 +5277,6 @@ void Tool::Draw(RenWin& window)
 	//检查
 	if (NeedEnterGet) Get(window);
 	if (NeedEnterMin) MinExe(window);
-	if (NeedEnterGeometricLibrary) EnterGeometricLibrary(window);
 	if (NeedEnterTerminal) EnterTerminal(window);
 	if (NeedEnterSave) EnterSaveOrOpen(window);
 	if (NeedEnterSetting) EnterSetting(window);

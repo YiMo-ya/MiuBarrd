@@ -11,6 +11,7 @@
 #include "Update.h"
 #include "Error.h"
 #include "Hotbar.h"
+#include "Suggestion.h"
 #include "AI.h"
 #include <dbghelp.h>
 #include <iostream>
@@ -318,6 +319,8 @@ void App(RenWin& window)
 
 		//绘制AI
 		//AI::Draw(window);
+
+		AI_Suggestion::Draw(window);
 
 		//书写逻辑
 		Write::WriteT(window);
