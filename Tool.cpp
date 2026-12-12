@@ -753,28 +753,15 @@ void MinExe(RenWin& window)
 	WindowScale.SetAnimation(10, TotalFrame / 2);
 
 	EV WindowY;
-	WindowY.SetAnimationStartValue(WindowSize.y / 2);
-	WindowY.SetAnimation(-WindowSize.y / 2, TotalFrame / 2);
-
+	
 	XWindow::DWM::SetWindowRoundCorner(window, CORNER_ROUND);
+	XWindow::SetWindowSize(window, ScreenSize.x - 2, ScreenSize.y - 2);
+	XWindow::MoveWindow(window, 1, 1);
 
-	while (!XMsg::IsClose(window))
-	{
-		XWindow::DelayFps(window, 60);
-
-		if (!WindowScale.IsAnimation()) break;
-
-		WindowScale.UpdateAnimation(XEase::EaseBasic::easeInCirc);
-		float Scale = WindowScale.value / 100.0;
-
-		int NewW = WindowSize.x * Scale, NewH = WindowSize.y * Scale;
-
-		XWindow::SetWindowSize(window, NewW,NewH);
-		XWindow::MoveWindow(window, (WindowSize.x - NewW) / 2, (WindowSize.y - NewH) * 0.9);
-	}
+	XWindow::AddWindowStyle(window, WS_CAPTION);
 
 	//最小化
-	XWindow::MinWindow(window);
+	PostMessage(window.getNativeHandle(), WM_SYSCOMMAND, SC_MINIMIZE, 0);
 	SetForegroundWindow(GetDesktopWindow());
 	SetActiveWindow(GetDesktopWindow());
 
@@ -787,6 +774,8 @@ void MinExe(RenWin& window)
 			break;
 		}
 	}
+
+	XWindow::RemoveWindowStyle(window, WS_CAPTION);
 
 	//还原
 	ShowWindow(window.getNativeHandle(), SW_RESTORE);
