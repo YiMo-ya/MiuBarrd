@@ -4608,6 +4608,8 @@ void DrawEraseRect(RenWin& window)
 //绘制
 #pragma region MyRegion
 
+int Write::DrawLayerCount = 0;
+
 static void SDFBatchPushCurve(sf::RenderTarget& target,
 	const vector<Vector2f>& pts,
 	Vector2f from, Vector2f to,
@@ -4643,8 +4645,10 @@ void DrawLayer(RenderTarget& window)
 
 	if (contentDirty)
 	{
+		Write::DrawLayerCount = 0;
+
 		WriteLayer.clear(Color::Transparent);
-		LightLayer.clear(Color::Transparent);
+		LightLayer.clear(Color(255,255,255,0));
 
 		bool IsLight = false;
 
@@ -4699,7 +4703,7 @@ void DrawLayer(RenderTarget& window)
 
 			//缓存 size()，避免循环中反复调用
 			int dataSize = (int)pd.Data[i].size();
-			int block = min(CHECKRECTBLOCK, dataSize / 10);
+			int block = min(CHECKRECTBLOCK, dataSize / 2);
 			if (block > 0)
 			{
 				for (int c = 0; c < dataSize; c += block)
@@ -4722,10 +4726,11 @@ void DrawLayer(RenderTarget& window)
 					break;
 				}
 			}
-			else NeedDraw = true;
 
 			if(NeedDraw)
 			{
+				Write::DrawLayerCount += 1;
+
 				for (int k = 0; k < pd.Data[i].size(); ++k)
 				{
 					auto& data = pd.Data[i][k];
@@ -4742,36 +4747,49 @@ void DrawLayer(RenderTarget& window)
 					if (sy1 > WindowSize.y && sy2 > WindowSize.y) continue;
 					if (sx1 > WindowSize.x && sx2 > WindowSize.x) continue;
 
+					if (Debug)
+					{
+						if (k % CHECKRECTBLOCK == 0)
+						{
+							XGraph::SetColor(Color::Yellow);
+							static int size = WindowSize.x / 100;
+							XGraph::SetFillColor(Color(255,0,0,100));
+							XGraph::LineShape::SetLineWidth(5);
+							XGraph::CircleShape::FillCircle(sx1, sy1, size, WriteLayer);
+							XGraph::CircleShape::FillCircle(sx2, sy2, size, WriteLayer);
+						}
+					}
+
 					//擦除逻辑
 					if (!TempLayer || data.TempLayer)
 					{
-						// 粗筛：笔迹包围盒与橡皮擦包围盒完全不相交时，无需进入精确判定。
-						// 柳叶笔额外把起点纳入包围盒，避免大面积填充笔迹被误剔除。
-						float minX = min(sx1, sx2);
-						float maxX = max(sx1, sx2);
-						float minY = min(sy1, sy2);
-						float maxY = max(sy1, sy2);
-						if (data.StartX >= 0 || data.StartY >= 0)
+						if(NeedErase(sx1, sy1, sx2, sy2, ErasePos))
 						{
-							minX = min(minX, ssx1);
-							maxX = max(maxX, ssx1);
-							minY = min(minY, ssy1);
-							maxY = max(maxY, ssy1);
-						}
-
-						const bool nearEraser =
-							maxX >= (float)hitLeft && minX <= (float)hitRight &&
-							maxY >= (float)hitTop && minY <= (float)hitBottom;
-
-						if (nearEraser)
-						{
-							if (data.StartX < 0 && data.StartY < 0)
+							// 粗筛：笔迹包围盒与橡皮擦包围盒完全不相交时，无需进入精确判定。
+							// 柳叶笔额外把起点纳入包围盒，避免大面积填充笔迹被误剔除。
+							float minX = min(sx1, sx2);
+							float maxX = max(sx1, sx2);
+							float minY = min(sy1, sy2);
+							float maxY = max(sy1, sy2);
+							if (data.StartX >= 0 || data.StartY >= 0)
 							{
-								if (NeedErase(sx1, sy1, sx2, sy2, ErasePos))
+								minX = min(minX, ssx1);
+								maxX = max(maxX, ssx1);
+								minY = min(minY, ssy1);
+								maxY = max(maxY, ssy1);
+							}
+
+							const bool nearEraser =
+								maxX >= (float)hitLeft && minX <= (float)hitRight &&
+								maxY >= (float)hitTop && minY <= (float)hitBottom;
+
+							if (nearEraser)
+							{
+								if (data.StartX < 0 && data.StartY < 0)
 								{
 									// 本行首次被擦除时记下「擦除前」整行快照，累积到本次擦除批次；
-									// 抬笔后由 WriteT 调 FlushEraseBatch 整体入栈一步，实现「一次擦除=一步撤销」。
-									// 入栈时机必须在真正修改数据之前，且此时 pd.Data[i] 仍为「擦除前」内容。
+										// 抬笔后由 WriteT 调 FlushEraseBatch 整体入栈一步，实现「一次擦除=一步撤销」。
+										// 入栈时机必须在真正修改数据之前，且此时 pd.Data[i] 仍为「擦除前」内容。
 									if (!pd.Data[i].empty())
 										RecordEraseSnapshot(i, pd.Data[i]);
 
@@ -4786,22 +4804,22 @@ void DrawLayer(RenderTarget& window)
 									--k;
 									continue;
 								}
-							}
-							else
-							{
-								if (NeedErase(sx1, sy1, sx2, sy2, ErasePos, true, ssx1, ssy1))
+								else
 								{
-									// 同上：柳叶笔（带起点）命中时也累积到批量快照，抬笔后整体作为一步入栈
-									if (!pd.Data[i].empty())
-										RecordEraseSnapshot(i, pd.Data[i]);
+									if (NeedErase(sx1, sy1, sx2, sy2, ErasePos, true, ssx1, ssy1))
+									{
+										// 同上：柳叶笔（带起点）命中时也累积到批量快照，抬笔后整体作为一步入栈
+										if (!pd.Data[i].empty())
+											RecordEraseSnapshot(i, pd.Data[i]);
 
-									if (eraseRows.empty() || eraseRows.back() != i)
-										eraseRows.push_back(i);
+										if (eraseRows.empty() || eraseRows.back() != i)
+											eraseRows.push_back(i);
 
-									swap(pd.Data[i][k], pd.Data[i].back());
-									pd.Data[i].pop_back();
-									--k;
-									continue;
+										swap(pd.Data[i][k], pd.Data[i].back());
+										pd.Data[i].pop_back();
+										--k;
+										continue;
+									}
 								}
 							}
 						}
@@ -6517,6 +6535,19 @@ void WriteSub(RenWin& window)
 		// 清理书写缓存
 		if (!WriteDataTemp.empty())
 		{
+			if (Debug)
+			{
+				static int WriteCount = 0;
+
+				WriteCount += WriteDataTemp.size();
+
+				if (WriteCount > 200)
+				{
+					WriteCount -= 200;
+					FlushWriteLayer = true;
+				}
+			}
+
 			auto& page = GetCurPage();
 			auto& data = page.Data;
 
@@ -6617,7 +6648,7 @@ void MoveCamera()
 						movex = x - temp_mousep.x;
 						movey = y - temp_mousep.y;
 
-						static int MaxMove = 60 * ScreenScale;
+						static int MaxMove = 300 * ScreenScale;
 
 						if(abs(movex) < MaxMove && abs(movey) < MaxMove)
 						{
@@ -8204,8 +8235,14 @@ void WriteFile::Load(wstring path)
 			}
 
 			d.color = Color(ir, ig, ib, ia);
-			PageData[curPageIndex].Data.push_back(vector<WriteData>());
-			PageData[curPageIndex].Data.back().push_back(d);
+
+			// 与落笔写入保持相同的分块策略：当前块写满 MAX_MEMORY_BLOCK 才另起一块，
+			// 否则 GetSize() 按 (块数 - 1) * MAX_MEMORY_BLOCK 估算会严重虚高
+			auto& pageData = PageData[curPageIndex].Data;
+			if (pageData.empty() || pageData.back().size() >= MAX_MEMORY_BLOCK)
+				pageData.emplace_back();
+
+			pageData.back().push_back(d);
 		}
 	}
 

@@ -9,6 +9,8 @@ NOXS; NOSTD;
 class Write
 {
 public:
+	static int DrawLayerCount;
+
 	static int TotalPage;
 	static int Page;
 	static int EraseSize;

@@ -13,105 +13,30 @@ namespace ImgScan
     {
 
         // ============================================================ 着色器源码
+        // 只做几何透视矫正，不做任何色彩/亮度处理：
+        // 用单应矩阵把目标画布坐标映射回源图坐标后直接取样输出，
+        // 保证矫正后的图像与原图像素色彩完全一致。
         constexpr const char* kFragmentShader = R"(
 uniform sampler2D uSource;
-uniform sampler2D uBg;
 uniform mat3      uH;
 uniform vec2      uOutSize;
-uniform vec2      uSrcSize;
-uniform float     uSharp;
-
-uniform float uBlack;
-uniform float uWhite;
-uniform float uGamma;
-uniform float uMaskEnable;
-uniform float uMaskLow;
-uniform float uMaskHigh;
-uniform float uFeather;
-uniform float uColorKeep;
-
-// 新增：中性灰参考，用于白平衡（在CPU端计算并传入）
-uniform vec3 uNeutralGray;
 
 void main()
 {
+    // gl_FragCoord 原点在左下，而 v 坐标（源图行方向）自上而下，故此处翻转 y
     vec2 uv = vec2(gl_FragCoord.x / uOutSize.x, 1.0 - gl_FragCoord.y / uOutSize.y);
 
     vec3 hp  = uH * vec3(uv, 1.0);
     vec2 suv = hp.xy / hp.z;
+
+    // 落在源图之外的区域输出全透明，避免边缘出现拉伸出的杂色
     if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
         gl_FragColor = vec4(0.0);
         return;
     }
 
-    vec3  c = texture2D(uSource, suv).rgb;
-
-    float bg = texture2D(uBg, suv).r;
-    
-    // ---- 核心修复：白平衡 + 亮度归一化 ----
-    // 1. 使用中性灰参考做白平衡，消除纸张色偏。
-    //    关键：白平衡只能改「颜色」，不能改「整体亮度」。
-    //    直接用 c / uNeutralGray 会把整幅图按 1/uNeutralGray 倍增益放大，
-    //    当纸张亮度不足 1.0 时（如 0.5）就相当于整体曝光 x2，导致严重过曝。
-    //    因此先除以中性灰，再乘回中性灰自身的亮度，把整体增益拉回 1.0，
-    //    只保留逐通道的比例（色偏校正）效果。
-    vec3  grayRef   = max(uNeutralGray, vec3(1e-4));
-    float refLuma   = dot(grayRef, vec3(0.299, 0.587, 0.114));
-    vec3  balancedC = c / grayRef * max(refLuma, 1e-4);
-    
-    // 2. 重新计算白平衡后的亮度
-    float balancedL = dot(balancedC, vec3(0.299, 0.587, 0.114));
-    
-    // 3. 亮度归一化（平场校正）
-    //    用逐像素亮度除以背景光照图，消除纸面明暗不均（中心亮、四角暗）。
-    //    这里 bg 是低频光照分布，比值本身已把整体亮度归一到 1.0 附近，
-    //    不要再引入额外增益，否则又会被推亮。
-    float n = balancedL / max(bg, 0.02);
-
-    // 4. 对比度映射
-    //    修好两件事：亮度可控、过渡平滑。
-    //    原先这一串级联（×1.45 → smoothstep(0.15,0.82) → 提白 +0.35）
-    //    会把亮度一路推高且失真；而窄区间的 smoothstep 会放大光照残差，
-    //    表现为「斑块 / 色阶断层」，也就是用户说的「一点也不平滑」。
-    //    现在只保留一次线性黑白场拉伸 + 一次 gamma，全部是单调连续映射：
-    //    - blackPoint 以下压成纯黑，whitePoint 以上提成纯白（尊重参数语义）；
-    //    - 中间为线性过渡，不再叠加额外增益，亮度不再漂移；
-    //    - 不再串联任何窄 smoothstep，避免放大 bg 的低频残差。
-    float v = clamp((n - uBlack) / max(uWhite - uBlack, 1e-3), 0.0, 1.0);
-    v = pow(v, uGamma);
-
-    // 6. 颜色恢复
-    // 关键修复：不能再用 balancedC * (v / balancedL) 做颜色恢复。
-    // 原因：v/balancedL 是「逐像素亮度增益」，当某个彩色像素本身很暗
-    // （如纯红 balancedC 的亮度 balancedL 很小），而对比度映射把 v 推高后，
-    // 该增益会非常大，使主色通道撞上 clamp(1.0) 饱和、其余通道被压低，
-    // 于是红色变成极深红、蓝色变成极浅蓝——颜色被推向极端。
-    //
-    // 正确做法：把原色拆成「灰度 + 色度偏移」，用映射后的亮度 v 作为新的灰度，
-    // 再叠加原始色度偏移（保持原图饱和度）。这样亮度严格等于 v，色相与
-    // 饱和度都不受增益失控影响，彩色不会失真为黑白或极端色。
-    vec3  chromaOffset = balancedC - vec3(balancedL);   // 纯色度分量（可正可负）
-    vec3  tint = clamp(vec3(v) + chromaOffset, 0.0, 1.0);
-    
-    vec3 gray = vec3(v);
-    // 冷调：蓝通道略抬、红通道略压，幅度很小（约 1.5%）
-    vec3 coolDoc = vec3(gray.r * 0.992, gray.g * 0.998, min(1.0, gray.b * 1.012));
-    
-    // uColorKeep=1 时保留白平衡后的原色，0 时退化为冷调灰阶
-    vec3 rgb  = mix(coolDoc, tint, uColorKeep);
-
-    float mask = mix(1.0, smoothstep(uMaskLow, uMaskHigh, bg), uMaskEnable);
-
-    // 7. 饱和度增强（替代原先的锐化）
-    //    在保持亮度不变的前提下拉开颜色与灰度的差距：
-    //    先求当前亮度，再按系数把每个通道相对灰度推远，
-    //    系数 1.0 = 原样，>1 = 更鲜艳。这里取 1.15 做温和提升。
-    //    注意：只在颜色通道上做，纯灰像素的 RGB 相等，饱和度处理不会改变它，
-    //    因此不会引入额外亮度（避免再次过曝）。
-    float satLuma = dot(rgb, vec3(0.299, 0.587, 0.114));
-    rgb = clamp(mix(vec3(satLuma), rgb, 1.15), 0.0, 1.0);
-
-    gl_FragColor = vec4(rgb, mask);
+    // 原样取样：颜色与 alpha 都不做改动
+    gl_FragColor = texture2D(uSource, suv);
 }
 )";
 
@@ -208,49 +133,17 @@ void main()
             return true;
         }
 
-        // 新增：计算图像中性灰（用于白平衡）
-        // 取图像中亮度最高的 5% 像素的平均值作为中性灰参考
-        Vector3f ComputeNeutralGray(const Image& img)
-        {
-            const Vector2u sz = img.getSize();
-            const uint8_t* px = img.getPixelsPtr();
-
-            vector<float> brightPixels;
-            brightPixels.reserve(sz.x * sz.y);
-
-            for (unsigned y = 0; y < sz.y; ++y)
-            {
-                for (unsigned x = 0; x < sz.x; ++x)
-                {
-                    const uint8_t* p = px + (size_t(y) * sz.x + x) * 4;
-                    float luma = Luma(p[0], p[1], p[2]);
-                    brightPixels.push_back(luma);
-                }
-            }
-
-            // 排序取最亮的 5%
-            size_t k = brightPixels.size() * 0.95f;
-            nth_element(brightPixels.begin(), brightPixels.begin() + k, brightPixels.end());
-
-            float sumLuma = 0.0f;
-            for (size_t i = k; i < brightPixels.size(); ++i)
-            {
-                sumLuma += brightPixels[i];
-            }
-            float avgBrightLuma = sumLuma / (brightPixels.size() - k);
-
-            // 假设最亮区域是白纸，其 RGB 应该相等
-            // 这里简化为用亮度平均值来估算中性灰
-            // 更精确的做法是取最亮像素的 RGB 平均值
-            return Vector3f(avgBrightLuma, avgBrightLuma, avgBrightLuma);
-        }
-
         bool DetectPaperQuad(const Image& img, Vector2f outQuad[4])
         {
             const Vector2u sz = img.getSize();
             if (sz.x < 16 || sz.y < 16) return false;
 
             const unsigned shrink = max(1u, max(sz.x, sz.y) / 256u);
+            // 缩采时每个缩采点代表源图中一块 shrink×shrink 的像素块，其真实中心在块的中央，
+            // 而不是块的左上角。之前把网格坐标直接当成像素坐标，导致检测出的四边形
+            // 系统性向左上偏 (shrink-1)/2 像素；透视拉正后整幅内容（含圆心）都随之偏移。
+            // 这里显式记录半个块的偏移量，后面所有「网格坐标 -> 源像素坐标」都加上它。
+            const float halfBlock = (float(shrink) - 1.0f) * 0.5f;
             const unsigned w = sz.x / shrink;
             const unsigned h = sz.y / shrink;
             if (w < 8 || h < 8) return false;
@@ -324,8 +217,9 @@ void main()
             pts.reserve(best.size());
             for (int idx : best)
             {
-                const float x = float(idx % int(w));
-                const float y = float(idx / int(w));
+                // 网格索引 -> 缩采块中心（加 0.5），再换回源图坐标系
+                const float x = (float(idx % int(w)) + 0.5f) * float(shrink);
+                const float y = (float(idx / int(w)) + 0.5f) * float(shrink);
                 pts.push_back({ x, y });
             }
 
@@ -399,19 +293,19 @@ void main()
                 if (s < bestCorner) { bestCorner = s; start = i; }
             }
 
-            Vector2f center = { 0.0f, 0.0f };
+            // 注意：pts 已是源图坐标（含块中心偏移），所以这里不能再乘 shrink，
+            // 否则会二次缩放，把四边形放大到画面之外（圆心会成倍偏移）。
+            Vector2f centerPx = { 0.0f, 0.0f };
             for (int i = 0; i < 4; ++i)
-                center += corner[i];
-            center *= 0.25f;
-            const Vector2f centerPx = center * float(shrink);
+                centerPx += corner[i];
+            centerPx *= 0.25f;
 
             const float expandRatio = 1.03f;
             const float expandPx = 6.0f;
 
             for (int i = 0; i < 4; ++i)
             {
-                const Vector2f& c = corner[(start + i) % 4];
-                const Vector2f px = { c.x * float(shrink), c.y * float(shrink) };
+                const Vector2f px = corner[(start + i) % 4];
 
                 const Vector2f dir = { px.x - centerPx.x, px.y - centerPx.y };
                 const float len = sqrt(dir.x * dir.x + dir.y * dir.y);
@@ -570,13 +464,8 @@ void main()
         if (!ComputeHomography(dstN, srcN, hm))
             return false;
 
-        // ---- 5. 背景/光照图 ----
-        Texture bgTex;
-        if (!bgTex.loadFromImage(BuildBackgroundMap(src)))
-            return false;
-        bgTex.setSmooth(true);   // 低分辨率图必须开线性过滤，否则会看到块状
-
-        // 源纹理走线性过滤，配合着色器锐化，避免放大时出现阶梯感
+        // ---- 5. 纹理过滤 ----
+        // 着色器只做透视重采样，源纹理开线性过滤即可保证放大平滑
         tex.setSmooth(true);
 
         // ---- 6. 着色器只编译一次 ----
@@ -589,20 +478,10 @@ void main()
                 return false;
         }
 
+        // 只传几何矫正所需参数，颜色完全由源图原样决定
         shader.setUniform("uSource", tex);
-        shader.setUniform("uBg", bgTex);
         shader.setUniform("uH", Glsl::Mat3(hm));   // 注意：SFML 的 Mat3 是列主序
         shader.setUniform("uOutSize", Vector2f(float(outW), float(outH)));
-        shader.setUniform("uSrcSize", Vector2f(float(srcSize.x), float(srcSize.y)));
-        shader.setUniform("uSharp", 0.45f);
-        shader.setUniform("uBlack", opt.blackPoint);
-        shader.setUniform("uWhite", opt.whitePoint);
-        shader.setUniform("uGamma", opt.gamma);
-        shader.setUniform("uMaskEnable", opt.enableMask ? 1.0f : 0.0f);
-        shader.setUniform("uMaskLow", opt.maskLow);
-        shader.setUniform("uMaskHigh", opt.maskHigh);
-        shader.setUniform("uFeather", opt.featherPx);
-        shader.setUniform("uColorKeep", opt.colorKeep);
 
         // ---- 7. 离屏渲染 ----
         RenderTexture rt(Vector2u{ outW, outH });

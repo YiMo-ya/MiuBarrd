@@ -240,8 +240,6 @@ static int UISpace;
 static int RoundSize;
 //总动画帧数
 static int TotalFrame;
-//整体UI透明度
-static int UIAlpha = 200;
 //未激活工具透明度
 static int NoActiveIconAlpha = 205;
 //收缩时间 
@@ -249,6 +247,12 @@ static int EXP_TIME = 60;
 //收缩缩放强度
 static int ScaleStrgengh = 70;
 static int MinFrame;
+//淡化时间
+static int AlphaOutTime = 300;
+//淡化最小值
+static int MaxAlpha = 200;
+static int MinAlpha = 100;
+static int AlphaSpeed = 10;
 
 static void UpdateMoreBarVisible();
 static void UpdatePageBar();
@@ -846,6 +850,9 @@ class MainBar
 	//底线基准长度
 	int BottomLineBasicLengh = WindowSize.x * 0.01;
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void Ext()
 	{
 		SetExtV(true);
@@ -921,7 +928,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1 - size.x.value * CenterX,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 
@@ -1065,6 +1072,18 @@ public:
 				}
 			}
 		}
+
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
+		}
 		
 		//绘制
 		if (NeedReDraw || UpdateUser > 0)
@@ -1153,7 +1172,7 @@ public:
 
 				if (XMsg::MouseMsg::IsMouseIn(x, y, w, h))
 				{
-
+					ClickClock = AlphaOutTime;
 					//当工具选项不等于当前选项，切换至此，且隐藏更多工具栏
 					if (Tool::ToolCount != i && i != 4)
 					{
@@ -1226,6 +1245,8 @@ public:
 
 				if (XMsg::MouseMsg::IsMouseIn(x, y, w, h))
 				{
+					ClickClock = AlphaOutTime;
+
 					if(i == 3)
 					{
 						Write::ResetMove();
@@ -1281,7 +1302,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1- size.x.value * CenterX,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, alpha));
 		window.draw(s);
 
 		NeedReDraw = false;
@@ -2275,7 +2296,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1 - size.x.value * CenterX,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 
@@ -2332,7 +2353,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1 - size.x.value * CenterX,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 
 		if (!PerNeedRedraw) NeedReDraw = false;
@@ -2729,6 +2750,9 @@ public:
 
 	EV2 pos, size;
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void Draw(RenWin& window)
 	{
 		static IMAGE Icon;
@@ -2767,6 +2791,18 @@ public:
 		pos.x.UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
 		pos.y.UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
 
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
+		}
+
 		//绘制
 		if (NeedReDraw || UpdateUser > 0)
 		{
@@ -2799,6 +2835,7 @@ public:
 		{
 			if(XMsg::MouseMsg::IsMouseIn(pos.x.value,pos.y.value - CenterY * size.y.value,size.x.value,size.y.value))
 			{
+				ClickClock = AlphaOutTime;
 				//最小化
 				Min(window);
 			}
@@ -2813,7 +2850,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 - CenterY * size.y.value });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, alpha));
 		window.draw(s);
 
 		//自动回放检测
@@ -2881,6 +2918,9 @@ public:
 
 	bool Exten = false;
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void DrawBack(RenWin& window)
 	{
 		static RenderTexture rtb;
@@ -2937,7 +2977,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 
@@ -3049,6 +3089,18 @@ public:
 			size.x,size.y,LinePointY1,LinePointY2,LineLengh1Scale,IconX[3],TextAlpha,IconTextAlpha[3]
 			);
 
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
+		}
+
 		//绘制
 		if (NeedReDraw || UpdateUser > 0)
 		{
@@ -3113,6 +3165,8 @@ public:
 			//展开收缩检测
 			if (XMsg::MouseMsg::IsMouseIn(pos.x.value + 1, pos.y.value + 1 - CenterY * size.y.value + size.y.value - BasicSize, BasicSize, BasicSize))
 			{
+				ClickClock = AlphaOutTime;
+
 				Exten = !Exten;
 
 				if (Exten)
@@ -3180,6 +3234,8 @@ public:
 							pos.y.value + 1 + size.y.value - size.y.value * CenterY - BasicSize * (i + 2) * 0.9 + BasicSize * 0.05, 
 							size.x.value * 0.9, BasicSize * 0.8))
 						{
+							ClickClock = AlphaOutTime;
+
 							if (i == 0) //退出
 							{
 								Exit(window);
@@ -3236,7 +3292,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 - CenterY  * size.y.value});
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, alpha));
 		window.draw(s);
 
 		//自动回放检测
@@ -3299,6 +3355,9 @@ public:
 
 	float CenterX = 0, CenterY = 0;
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void DrawBack(RenWin& window)
 	{
 		static RenderTexture rtb;
@@ -3355,7 +3414,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 - size.y.value * CenterY });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 	void Draw(RenWin& window)
@@ -3435,6 +3494,18 @@ public:
 					}
 				}
 			}
+		}
+
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
 		}
 
 		int page = Write::Page + 1;
@@ -3585,6 +3656,8 @@ public:
 			{
 				if (XMsg::MouseMsg::IsMouseIn(pos.x.value + BasicSize * i, pos.y.value, BasicSize, BasicSize))
 				{
+					ClickClock = AlphaOutTime;
+
 					if(!WriteCamera::EnableWriteCamera || page > 2)
 					{
 						if (i == 0)
@@ -3618,7 +3691,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 - CenterY * size.y.value });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, alpha));
 		window.draw(s);
 
 		//自动回放检测
@@ -3691,6 +3764,9 @@ public:
 	//左部标签
 	bool left = true;
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void Draw(RenWin& window)
 	{
 		static int BasicSizeTemp = BasicSize * 0.6;
@@ -3762,6 +3838,18 @@ public:
 
 		if (IsHide && !NeedReDraw) return;
 
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
+		}
+
 		//绘制
 		if (NeedReDraw || UpdateUser > 0)
 		{
@@ -3812,12 +3900,16 @@ public:
 					ArrowOffset[0].SetAnimationStartValue(BasicSizeTemp * 0.2);
 					ArrowOffset[0].SetAnimation(0, TotalFrame);
 					UpPage();
+
+					ClickClock = AlphaOutTime;
 				}
 				if (XMsg::MouseMsg::IsMouseIn(x + pos[1].x.value, y + pos[1].y.value, BasicSizeTemp, BasicSizeTemp))
 				{
 					ArrowOffset[1].SetAnimationStartValue(BasicSizeTemp * 0.2);
 					ArrowOffset[1].SetAnimation(0, TotalFrame);
 					DownPage();
+
+					ClickClock = AlphaOutTime;
 				}
 			}
 			else
@@ -3830,12 +3922,16 @@ public:
 					ArrowOffset[0].SetAnimationStartValue(BasicSizeTemp * 0.2);
 					ArrowOffset[0].SetAnimation(0, TotalFrame);
 					UpPage();
+
+					ClickClock = AlphaOutTime;
 				}
 				if (XMsg::MouseMsg::IsMouseIn(x + pos[1].x.value, y + pos[1].y.value, BasicSizeTemp, BasicSizeTemp))
 				{
 					ArrowOffset[1].SetAnimationStartValue(BasicSizeTemp * 0.2);
 					ArrowOffset[1].SetAnimation(0, TotalFrame);
 					DownPage();
+
+					ClickClock = AlphaOutTime;
 				}
 			}
 		}
@@ -3874,7 +3970,7 @@ public:
 			static float y = WindowSize.y / 2 - BasicSizeTemp - UISpace;
 			s.setPosition({ x,y });
 		}
-		s.setColor(Color(255, 255, 255, UIAlpha / 1.3));
+		s.setColor(Color(255, 255, 255, alpha / 1.3));
 		window.draw(s);
 
 		//自动回放检测
@@ -4250,7 +4346,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 
@@ -4586,7 +4682,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1,pos.y.value - 1 });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		s.setScale(Vector2f(1, xScale.value / 100.0));
 		window.draw(s);
 
@@ -4835,6 +4931,9 @@ public:
 	EV MoreIconScale[5];
 	EV MoreIconOffsetY[5];
 
+	int alpha = 255;
+	int ClickClock = 0;
+
 	void DrawBack(RenWin& window)
 	{
 		static RenderTexture rtb;
@@ -4891,7 +4990,7 @@ public:
 		Sprite s(rtb.getTexture());
 
 		s.setPosition({ pos.x.value - 1 + MainToolBar.size.x.value / 2 + UISpace,pos.y.value - 1 - CenterY * size.y.value });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, 200));
 		window.draw(s);
 	}
 	void Draw(RenWin& window)
@@ -4985,6 +5084,18 @@ public:
 			pos.y.UpdateAnimation(XEase::EaseBasic::easeOutBack, 1.5);
 		}
 
+		if (ClickClock > 0)
+		{
+			if (alpha + AlphaSpeed * 2 < MaxAlpha) alpha += AlphaSpeed * 2;
+			else alpha = MaxAlpha;
+			ClickClock -= 1;
+		}
+		else
+		{
+			if (alpha - AlphaSpeed > MinAlpha) alpha -= AlphaSpeed;
+			else alpha = MinAlpha;
+		}
+
 		//绘制
 		if (NeedReDraw || UpdateUser > 0)
 		{
@@ -5073,8 +5184,10 @@ public:
 		{
 			if (XMsg::MouseMsg::IsMouseIn(pos.x.value - 1 + MainToolBar.size.x.value / 2 + UISpace, pos.y.value - CenterY * size.y.value, BasicSize, size.y.value))
 			{
-				//最小化
+				//管理相机
 				ManageCamera(window);
+
+				ClickClock = AlphaOutTime;
 			}
 
 			if (ENABLE_CAMERA)
@@ -5086,6 +5199,8 @@ public:
 						pos.y.value - CenterY * size.y.value, 
 						BasicSize, size.y.value))
 					{
+						ClickClock = AlphaOutTime;
+
 						//拍照
 						if (i == 0)
 						{
@@ -5130,7 +5245,7 @@ public:
 		Sprite s(rt.getTexture());
 		
 		s.setPosition({ pos.x.value - 1 + MainToolBar.size.x.value / 2 + UISpace,pos.y.value - 1 - CenterY * size.y.value });
-		s.setColor(Color(255, 255, 255, UIAlpha));
+		s.setColor(Color(255, 255, 255, alpha));
 		window.draw(s);
 
 		//自动回放检测

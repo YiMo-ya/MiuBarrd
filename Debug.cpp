@@ -455,6 +455,8 @@ void DrawLeft(RenWin& window)
 
     int WriteSize = WriteUsage::GetSize();
     XText::Xyprintf(Pos.x, Pos.y + Space * 6, L"CURDATASIZE >> " + to_wstring(WriteSize), window);
+
+    XText::Xyprintf(Pos.x, Pos.y + Space * 7, L"LAYERCOUNT >> " + to_wstring(Write::DrawLayerCount), window);
 }
 
 void DrawRight(RenWin& window)

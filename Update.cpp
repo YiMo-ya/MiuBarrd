@@ -12,7 +12,7 @@ void ShowUpdate(RenWin& window)
 {
 	bool Success = VideoLoader::OpenVideo(L"Update.dll");
 
-	int TextAlpha = 0; bool AlphaDown = false; int Speed = 3;
+	int TextAlpha = 0; bool AlphaDown = false; int Speed = 6;
 	IMAGE Text, TextBack;
 	XImage::NewImage(Text, ImgPath + L"\\Update\\Text.dll");
 	XImage::NewImage(TextBack, ImgPath + L"\\Update\\TextBack.dll");
@@ -26,7 +26,7 @@ void ShowUpdate(RenWin& window)
 
 		while (XMsg::IsOpen(window))
 		{
-			XWindow::DelayFps(window, 60);
+			XWindow::DelayFps(window, 30);
 
 			IMAGE Videos;
 			if(VideoLoader::GetNowFps(Videos))

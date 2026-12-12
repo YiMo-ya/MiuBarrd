@@ -13,7 +13,7 @@ namespace ImgScan
         float whitePoint = 0.88f;  ///< 归一化白场：高于此亮度提成纯白
         float gamma = 1.0f;   ///< 中间调伽马；>1 更亮，<1 更暗
         float featherPx = 0.0f;   ///< 成品边缘羽化宽度（像素）；0=不羽化，避免透明黑背景在纸边形成黑晕
-        float colorKeep = 1.0f;   ///< 0=纯灰度文档，1=完全保留原色（默认保留原色，避免扫描后颜色变黑白）
+        float colorKeep = 1.0f;   ///< 已废弃：颜色矫正逻辑已移除，该字段当前不生效，矫正结果恒为灰度
         float maskLow = 0.25f;  ///< 背景判定下限（相对纸张亮度）
         float maskHigh = 0.55f;  ///< 背景判定上限
     };
