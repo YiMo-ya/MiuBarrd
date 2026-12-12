@@ -384,7 +384,7 @@ const int MAX_MEMORY_BLOCK = 1500;
 struct WriteData
 {
 	Color color = Color::White;
-	float x, y, x2, y2;
+	int x, y, x2, y2;
 
 	float w = 1;
 
@@ -398,7 +398,7 @@ struct WriteData
 	// 贝塞尔曲线展开后的采样点（世界坐标，首元素为 x/y、末元素为 x2/y2）。
 	// 由 WriteSub 在落笔时一次性算好；绘制阶段只按这些点连线段，不再做任何坐标变换。
 	// 为空时表示本段未参与曲线平滑，绘制退化为单条 from→to 直线。
-	vector<Vector2f> CurvePts;
+	vector<Vector2i> CurvePts;
 };
 
 //临时书写数据
@@ -4611,8 +4611,8 @@ void DrawEraseRect(RenWin& window)
 int Write::DrawLayerCount = 0;
 
 static void SDFBatchPushCurve(sf::RenderTarget& target,
-	const vector<Vector2f>& pts,
-	Vector2f from, Vector2f to,
+	const vector<Vector2i>& pts,
+	Vector2i from, Vector2i to,
 	float scale, const Vector2i& camPos)
 {
 	if (pts.size() < 2)
@@ -4710,12 +4710,12 @@ void DrawLayer(RenderTarget& window)
 				{
 					auto& data = pd.Data[i][c];
 
-					float sx1 = data.x * scale + camScaleX;
-					float sy1 = data.y * scale + camScaleY;
-					float sx2 = data.x2 * scale + camScaleX;
-					float sy2 = data.y2 * scale + camScaleY;
-					float ssx1 = data.StartX * scale + camScaleX;
-					float ssy1 = data.StartY * scale + camScaleY;
+					int sx1 = data.x * scale + camScaleX;
+					int sy1 = data.y * scale + camScaleY;
+					int sx2 = data.x2 * scale + camScaleX;
+					int sy2 = data.y2 * scale + camScaleY;
+					int ssx1 = data.StartX * scale + camScaleX;
+					int ssy1 = data.StartY * scale + camScaleY;
 
 					if (sx1 < 0 && sx2 < 0) continue;
 					if (sy1 < 0 && sy2 < 0) continue;
@@ -4735,12 +4735,12 @@ void DrawLayer(RenderTarget& window)
 				{
 					auto& data = pd.Data[i][k];
 
-					float sx1 = data.x * scale + camScaleX;
-					float sy1 = data.y * scale + camScaleY;
-					float sx2 = data.x2 * scale + camScaleX;
-					float sy2 = data.y2 * scale + camScaleY;
-					float ssx1 = data.StartX * scale + camScaleX;
-					float ssy1 = data.StartY * scale + camScaleY;
+					int sx1 = data.x * scale + camScaleX;
+					int sy1 = data.y * scale + camScaleY;
+					int sx2 = data.x2 * scale + camScaleX;
+					int sy2 = data.y2 * scale + camScaleY;
+					int ssx1 = data.StartX * scale + camScaleX;
+					int ssy1 = data.StartY * scale + camScaleY;
 
 					if (sx1 < 0 && sx2 < 0) continue;
 					if (sy1 < 0 && sy2 < 0) continue;
@@ -4875,7 +4875,7 @@ void DrawLayer(RenderTarget& window)
 							// 绘制阶段只把它们换算到目标像素坐标后提交线段，不再做任何曲线求值，
 							// 保证「坐标变换只在 WriteSub、绘制不改坐标」这一约束。
 							SDFBatchPushCurve(layer, data.CurvePts,
-								Vector2f(sx1, sy1), Vector2f(sx2, sy2),
+								Vector2i(sx1, sy1), Vector2i(sx2, sy2),
 								scale, pd.CameraPos);
 						}
 						else
@@ -5018,7 +5018,7 @@ void DrawNowLayer(RenderTarget& window)
 					// 本段曲线采样点已由 WriteSub 在落笔时算好并存入 WriteData（世界坐标），
 					// 绘制阶段只把它们换算到目标像素坐标后提交线段，不再做任何曲线求值。
 					SDFBatchPushCurve(WriteTempLayer, data.CurvePts,
-						Vector2f(sx1, sy1), Vector2f(sx2, sy2),
+						Vector2i(sx1, sy1), Vector2i(sx2, sy2),
 						scale, pd.CameraPos);
 				}
 				else
@@ -5196,8 +5196,8 @@ bool StraightenWriteData(
 	// ---------- 3. 投影到主轴，计算长度 ----------
 	float minProj = 1e30f, maxProj = -1e30f;
 
-	vector<float> proj(N);
-	vector<float> dist(N);
+	vector<int> proj(N);
+	vector<int> dist(N);
 
 	for (size_t k = 0; k < N; ++k) {
 		const auto& d = WriteDataTemp[k];
@@ -5368,7 +5368,7 @@ bool StraightenWriteData(
 		d.w = Tool::PenSize;
 		if (WriteCamera::EnableWriteCamera) d.w /= 3;
 
-		auto project = [&](float x, float y, float& ox, float& oy) {
+		auto project = [&](int x, int y, int& ox, int& oy) {
 			float p = (x - cx) * dirX + (y - cy) * dirY;
 			ox = cx + p * dirX;
 			oy = cy + p * dirY;
@@ -5636,7 +5636,7 @@ bool StraightenWriteDataToCircle(
 
 			if (!(meanR > 1e-2f) || !isfinite(meanR)) return false;
 
-			auto project = [&](float x, float y, float& ox, float& oy) {
+			auto project = [&](int x, int y, int& ox, int& oy) {
 				float dx = x - cx, dy = y - cy;
 				if (!(dx * dx + dy * dy > 1e-8f)) { ox = x; oy = y; return; }
 				float a = atan2f(dy, dx);
@@ -5685,7 +5685,7 @@ bool StraightenWriteDataToCircle(
 			d.w = Tool::PenSize;
 			if (WriteCamera::EnableWriteCamera) d.w /= 3;
 
-			auto project = [&](float x, float y, float& ox, float& oy) {
+			auto project = [&](int x, int y, int& ox, int& oy) {
 				float u = x - cx, v = y - cy;
 				if (u * u + v * v < 1e-8f) { ox = x; oy = y; return; }
 				float a = u * dirX + v * dirY;

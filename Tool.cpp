@@ -252,7 +252,7 @@ static int AlphaOutTime = 300;
 //淡化最小值
 static int MaxAlpha = 200;
 static int MinAlpha = 100;
-static int AlphaSpeed = 10;
+static int AlphaSpeed = 5;
 
 static void UpdateMoreBarVisible();
 static void UpdatePageBar();
